@@ -58,6 +58,12 @@ export async function readRepoLabels(repository: string): Promise<string[]> {
   return rows.map((row) => String(row.name ?? "")).filter(Boolean);
 }
 
+export async function readIssueState(repository: string, number: number): Promise<string | null> {
+  const result = await gh(["issue", "view", String(number), "--repo", repository, "--json", "state"]);
+  if (!result.ok) return null;
+  return String(parseJson<any>(result.stdout)?.state ?? "") || null;
+}
+
 export async function issueNodeId(repository: string, number: number): Promise<string | null> {
   const [owner, name] = repository.split("/");
   const result = await gh([

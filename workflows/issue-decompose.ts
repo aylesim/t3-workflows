@@ -21,6 +21,7 @@ import {
   planPublication,
   publicationKey,
   publicationOutcome,
+  sliceRecordKey,
   validateDecomposition,
   type ExistingChild,
   type ProposedPlan,
@@ -33,6 +34,7 @@ import {
   findMarkerChild,
   issueNodeId,
   linkSubIssue,
+  readIssueState,
   verifyRelationships,
 } from "./issue-decompose/github.ts";
 import { assessWorkflowV8 } from "./issue-assess/definition.ts";
@@ -380,6 +382,13 @@ const SliceOutcomeSchema = Schema.Struct({
   errors: Schema.Array(Schema.String),
 });
 
+const SliceRecord = Schema.Struct({
+  number: Schema.Number,
+  url: Schema.String,
+  createdAt: Schema.String,
+  baseSha: Schema.String,
+});
+
 const PublicationSliceSchema = Schema.Struct({
   ok: Schema.Boolean,
   id: Schema.String,
@@ -601,8 +610,8 @@ function draftBrief(input: {
       : "(no deterministic criteria; derive them from the body and return them in criteria)",
     `Criteria basis: ${input.basis}. ${
       input.basis === "agent"
-        ? "You must return the criteria you derive, as a faithful restatement of the body."
-        : "Echo every criterion id and text exactly in your result; do not reword, drop or merge them."
+        ? "No authoritative extraction exists: derive the criteria from the body and return them as C1..Cn; they become the coverage key."
+        : "The list above is authoritative and immutable. Echo it for readability if you like, but coverage MUST use exactly these ids."
     }`,
     "",
     "## Assessment (a hypothesis, not a requirement)",
@@ -640,6 +649,7 @@ function draftBrief(input: {
     "- Preserve accepted ADRs, glossary language and the existing architecture. Put concrete constraints in constraints.",
     "- Unresolved product decisions stay unresolved: list them in unresolvedRequirements or mark the slice needs-info; never invent a requirement.",
     "- Every slice should name the original criterion it contributes to. A pure prefactor may leave requirementsCovered empty only when a covered slice depends on it; a standalone slice with no criterion is rejected.",
+    "- requirementsCovered must contain only ids from the authoritative list above (C1..Cn). Never invent sub-criterion ids such as gate-professional-page; if you want finer labels, describe them in the objective, not in coverage.",
     "- Dependencies may reference other slice ids or existing issue numbers. A slice blocked only inside this batch is still ready-for-agent; external or human blockers must be explicit.",
     "- If an open sub-issue already covers a slice, set reuseIssue to its number instead of creating a duplicate.",
     `- Produce between 2 and ${input.maxSlices} slices.`,
@@ -860,7 +870,7 @@ export default workflow(
     const leaseMinutes = numberInRange(payload.publication?.leaseMinutes, 60, 15, 1440);
     const minSlices = numberInRange(payload.decomposition?.minSlices, 2, 2, 12);
     const maxSlices = numberInRange(payload.decomposition?.maxSlices, 8, minSlices, 12);
-    const maxRevisionAttempts = numberInRange(payload.decomposition?.maxRevisionAttempts, 1, 0, 2);
+    const maxRevisionAttempts = numberInRange(payload.decomposition?.maxRevisionAttempts, 2, 0, 2);
     const timeoutMinutes = numberInRange(payload.decomposition?.timeoutMinutes, 20, 1, 40);
     const exploreToolCalls = numberInRange(payload.decomposition?.exploreToolCalls, 60, 1, 200);
     const decompositionModel = payload.models?.decomposition ?? DEEPSEEK;
@@ -1418,7 +1428,7 @@ export default workflow(
         const result = yield* step(
           `publish-${slice.id}`,
           { returns: PublicationSliceSchema },
-          io(async () => {
+          Effect.gen(function* () {
             const errors: string[] = [];
             let number: number | null = slice.reuseIssue ?? null;
             let url = "";
@@ -1427,21 +1437,55 @@ export default workflow(
             let linked = false;
             const blockedBy: number[] = [];
             const labels = [...new Set([...labelsForSlice(slice, mapping), ...inherited])];
+            const record = store.entry(
+              sliceRecordKey(payload.repository, payload.issue, slice.id),
+              SliceRecord,
+            );
+            const failure = (message: string) => ({
+              ok: false,
+              id: slice.id,
+              number,
+              url,
+              created,
+              reused,
+              linked: false,
+              blockedBy,
+              skippedLabels: [] as string[],
+              errors: [message],
+            });
+
+            // The store is the authoritative recovery identity: it is written
+            // immediately after create, before the link, so a crash between
+            // the two does not produce a duplicate on resume.
+            if (!number) {
+              const stored = Option.getOrUndefined(yield* record.get);
+              if (stored) {
+                number = stored.number;
+                url = stored.url;
+                reused = true;
+              }
+            }
 
             if (!number) {
-              const existing = await findMarkerChild({
-                repository: payload.repository,
-                parent: payload.issue,
-                sliceId: slice.id,
-                markerPattern: markerFor(payload.issue, slice.id),
-              });
+              const existing = yield* io(() =>
+                findMarkerChild({
+                  repository: payload.repository,
+                  parent: payload.issue,
+                  sliceId: slice.id,
+                  markerPattern: markerFor(payload.issue, slice.id),
+                }),
+              );
               if (existing) {
                 number = existing.number;
                 url = existing.url;
                 reused = true;
-                if (existing.state.toUpperCase() !== "OPEN") {
-                  errors.push(`existing child #${existing.number} is ${existing.state}; refusing to reuse closed work`);
-                }
+              }
+            }
+
+            if (number) {
+              const state = yield* io(() => readIssueState(payload.repository, number as number));
+              if (state !== null && state.toUpperCase() !== "OPEN") {
+                return failure(`existing child #${number} is ${state}; refusing to reuse closed work`);
               }
             }
 
@@ -1458,14 +1502,16 @@ export default workflow(
                 })),
                 existingBlockers: slice.existingBlockers,
               });
-              const createdIssue = await createIssue({
-                repository: payload.repository,
-                title: slice.title,
-                body,
-                labels,
-                availableLabels: context.repoLabels,
-                milestone: milestoneTitle,
-              });
+              const createdIssue = yield* io(() =>
+                createIssue({
+                  repository: payload.repository,
+                  title: slice.title,
+                  body,
+                  labels,
+                  availableLabels: context.repoLabels,
+                  milestone: milestoneTitle,
+                }),
+              );
               for (const label of createdIssue.skippedLabels) skippedLabels.add(label);
               if (!createdIssue.ok || !createdIssue.number || !createdIssue.nodeId) {
                 throw new Error(`creating slice ${slice.id} failed: ${createdIssue.error ?? "unknown error"}`);
@@ -1473,22 +1519,26 @@ export default workflow(
               number = createdIssue.number;
               url = createdIssue.url;
               created = true;
+              yield* record.set({
+                number,
+                url,
+                createdAt: new Date().toISOString(),
+                baseSha: context.base.baseSha,
+              });
             }
 
-            if (!number) {
-              return { ok: false, id: slice.id, number: null, url: "", created, reused, linked: false, blockedBy, skippedLabels: [], errors: ["no issue number resolved"] };
-            }
-
-            const nodeId = await issueNodeId(payload.repository, number);
+            const nodeId = yield* io(() => issueNodeId(payload.repository, number as number));
             if (!nodeId) throw new Error(`issue #${number} node id unavailable`);
 
             const alreadyChild = preflight.parent.children.some((child) => child.number === number);
-            const link = await linkSubIssue({
-              repository: payload.repository,
-              parentNodeId: preflight.parent.nodeId,
-              childNodeId: nodeId,
-              alreadyChild,
-            });
+            const link = yield* io(() =>
+              linkSubIssue({
+                repository: payload.repository,
+                parentNodeId: preflight.parent.nodeId,
+                childNodeId: nodeId,
+                alreadyChild,
+              }),
+            );
             linked = link.ok;
             if (!link.ok) throw new Error(`linking #${number} to the parent failed: ${link.error ?? "unknown error"}`);
 
@@ -1498,16 +1548,20 @@ export default workflow(
                 errors.push(`dependency ${dependency} was not published before ${slice.id}`);
                 continue;
               }
-              const blockerNode = await issueNodeId(payload.repository, blockerNumber);
+              const blockerNode = yield* io(() => issueNodeId(payload.repository, blockerNumber));
               if (!blockerNode) throw new Error(`dependency #${blockerNumber} node id unavailable`);
-              const blocked = await addBlockedBy({ issueNodeId: nodeId, blockingNodeId: blockerNode });
+              const blocked = yield* io(() =>
+                addBlockedBy({ issueNodeId: nodeId, blockingNodeId: blockerNode }),
+              );
               if (!blocked.ok) throw new Error(`blocked-by #${blockerNumber} failed: ${blocked.error ?? "unknown error"}`);
               blockedBy.push(blockerNumber);
             }
             for (const blockerNumber of slice.existingBlockers) {
-              const blockerNode = await issueNodeId(payload.repository, blockerNumber);
+              const blockerNode = yield* io(() => issueNodeId(payload.repository, blockerNumber));
               if (!blockerNode) throw new Error(`existing blocker #${blockerNumber} node id unavailable`);
-              const blocked = await addBlockedBy({ issueNodeId: nodeId, blockingNodeId: blockerNode });
+              const blocked = yield* io(() =>
+                addBlockedBy({ issueNodeId: nodeId, blockingNodeId: blockerNode }),
+              );
               if (!blocked.ok) throw new Error(`blocked-by #${blockerNumber} failed: ${blocked.error ?? "unknown error"}`);
               blockedBy.push(blockerNumber);
             }

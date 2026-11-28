@@ -110,16 +110,48 @@ test("every original criterion must be covered or explicitly unresolved", () => 
   assert.equal(validate(resolved).ok, true);
 });
 
-test("coverage cannot silently disappear through rewording", () => {
+test("coverage is keyed by authoritative ids, not the plan's restatement", () => {
+  // The plan may echo or reword criteria; only coverage ids are authoritative.
   const reworded = plan({
-    criteria: [criteria[0], { id: "C2", text: "A proof" }, criteria[2]],
+    criteria: [{ id: "C1", text: "A proof" }],
+    slices: [
+      slice({ id: "slice-a", title: "First flow", requirementsCovered: ["C1"] }),
+      slice({ id: "slice-b", title: "Second flow", requirementsCovered: ["C2", "C3"] }),
+    ],
   });
-  const report = validate(reworded);
-  assert.equal(report.ok, false);
-  assert.ok(report.errors.some((error) => /C2 was reworded/.test(error)));
+  assert.equal(validate(reworded).ok, true);
 
-  const dropped = plan({ criteria: [criteria[0], criteria[1]] });
-  assert.ok(validate(dropped).errors.some((error) => /C3 is missing from the plan|plan lists 2/.test(error)));
+  const dropped = plan({
+    slices: [
+      slice({ id: "slice-a", title: "First flow", requirementsCovered: ["C1"] }),
+      slice({ id: "slice-b", title: "Second flow", requirementsCovered: ["C2"] }),
+    ],
+  });
+  assert.ok(validate(dropped).errors.some((error) => /Criterion C3 is neither covered/.test(error)));
+});
+
+test("agent-derived criteria become the coverage key when extraction is insufficient", () => {
+  const derived = [
+    { id: "C1", text: "One derived requirement." },
+    { id: "C2", text: "Another derived requirement." },
+  ];
+  const candidate = plan({
+    criteria: derived,
+    slices: [
+      slice({ id: "slice-a", title: "First flow", requirementsCovered: ["C1"] }),
+      slice({ id: "slice-b", title: "Second flow", requirementsCovered: ["C2"] }),
+    ],
+  });
+  const report = validateDecomposition(candidate, {
+    parent: 100,
+    criteria: derived,
+    criteriaBasis: "agent",
+    existingChildren: [],
+    knownIssues: [],
+    maxSlices: 8,
+    minSlices: 2,
+  });
+  assert.equal(report.ok, true);
 });
 
 test("unknown criterion ids and fully unresolved plans are rejected", () => {

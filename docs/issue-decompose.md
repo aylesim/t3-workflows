@@ -125,7 +125,9 @@ listed in `unresolvedRequirements` or make the slice `needs-info`.
 
 - Every original criterion id is covered by at least one slice or explicitly unresolved with a
   reason; unknown ids and a fully unresolved plan are errors.
-- The plan echoes the original criteria exactly; rewording, dropping or merging them is an error.
+- Coverage is keyed by the workflow's authoritative ids; the plan's restatement of the criteria is
+  never trusted for coverage. When extraction is insufficient, the agent-derived list becomes the
+  key and the result marks the basis `agent`.
 - Slice ids are lowercase slugs; titles are unique, ≤120 characters, and required fields are non-empty.
 - A slice with no direct criterion is accepted only as an enabling prefactor that a covered slice
   depends on (transitively); a standalone slice is an error.
@@ -160,9 +162,12 @@ the agent's responsibility and, when configured, the stronger reviewer's.
 ### Idempotency and recovery
 
 - The exclusive parent lease prevents two publish runs at once.
-- Before creating, each slice searches for its marker (including issues created before a crash but
-  not yet linked) and reuses an open match. A completed publication replayed on a new key creates
-  nothing.
+- Immediately after creation, each slice's number and URL are written to
+  `issue-decompose/<owner/repo>#<issue>/slices/<slice-id>`. On replay this store record is the
+  authoritative identity, so a crash between create and link does not create a duplicate. A marker
+  search is the secondary identity for an issue created by an earlier run whose store record is
+  missing; on private repositories GitHub's search API can return 404 to the token, so the store is
+  deliberately primary. A completed publication replayed on a new key creates nothing.
 - One journaled step per slice; a failed step pauses the run and resumes from the same step.
   Marker lookup makes the re-run safe. An interrupted run that is resumed reuses what exists.
 - The publication record is stored at
@@ -196,6 +201,8 @@ Key fields:
 - GitHub mutations happen only in deterministic steps, never in the agent.
 - The workflow is additive: `issue-assess` v7 remains defined for old journals, and v8 is the same
   body with analysis runs excluded from its `already-in-progress` check.
+- Marker search on a private repository depends on the token's search access; the per-slice store
+  record is the primary recovery identity and does not.
 
 ## Validation
 
@@ -217,9 +224,10 @@ Live read-only preview against `aylesim/ContextNetwork` issue #143 at base
   used) and two slices validated. 4m37s.
 - `edfee7dfb712167aac381338a1d0e3d4` — supplied assessment, four slices, full slice detail
   returned. 4m10s.
-- `23d6cc95a912d02e6f1f5a8b4b423e73` — the final published bytes, supplied assessment, two slices
-  (one ready, one human-only) validated. 6m10s. Granularity varies between runs; this run is
-  coarser than the representative four-slice preview above.
+- `23d6cc95a912d02e6f1f5a8b4b423e73` — supplied assessment, two slices (one ready, one human-only)
+  validated. 6m10s.
+- `cc93dca78187bf17afca72111998a499` — final bytes with coverage keyed to authoritative ids:
+  supplied assessment, five slices, zero validation errors. 4m. Granularity varies between runs.
 
 No issue was created, edited, labelled or closed on ContextNetwork. Live publication, native
 relationship creation and interrupted-run recovery were **not** exercised because no disposable

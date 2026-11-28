@@ -91,6 +91,10 @@ export function publicationKey(repository: string, issue: number): string {
   return `issue-decompose/${normalizeRepository(repository)}#${issue}/publication`;
 }
 
+export function sliceRecordKey(repository: string, issue: number, sliceId: string): string {
+  return `issue-decompose/${normalizeRepository(repository)}#${issue}/slices/${sliceId}`;
+}
+
 export interface LeaseSnapshot {
   runId: string;
   owner: string;
@@ -205,22 +209,9 @@ export function validateDecomposition(plan: ProposedPlan, input: ValidationInput
     }
   }
 
-  // The plan must echo the original criteria exactly; silent rewording is not allowed.
+  // The workflow's criteria are authoritative; the plan's restatement is not
+  // trusted for coverage.
   const expected = input.criteria;
-  if (input.criteriaBasis !== "agent") {
-    if (plan.criteria.length !== expected.length) {
-      errors.push(`The plan lists ${plan.criteria.length} original criteria; ${expected.length} were supplied.`);
-    }
-    for (const criterion of expected) {
-      const echoed = plan.criteria.find((candidate) => candidate.id === criterion.id);
-      if (!echoed) {
-        errors.push(`Original criterion ${criterion.id} is missing from the plan.`);
-      } else if (echoed.text.trim() !== criterion.text.trim()) {
-        errors.push(`Original criterion ${criterion.id} was reworded.`);
-      }
-    }
-  }
-
   const criteriaIds = new Set(expected.map((criterion) => criterion.id));
   const unresolved = new Map(
     (plan.unresolvedRequirements ?? []).map((entry) => [entry.criterionId, entry.reason] as const),

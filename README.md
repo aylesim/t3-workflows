@@ -719,7 +719,8 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   (`3e3b889301fa20bfcd9df6043d8f2306`) and validated five slices in 6m08s; `65c189f16f768989db2f93ae19ddd4eb`
   reused a fresh supplied assessment (assessment model unused) and validated two slices in 4m37s;
   `edfee7dfb712167aac381338a1d0e3d4` returned four fully detailed slices in 4m10s; the final
-  published bytes revalidated as `23d6cc95a912d02e6f1f5a8b4b423e73` with two slices. No GitHub issue
+  published bytes revalidated as `cc93dca78187bf17afca72111998a499` with five slices and zero
+  validation errors. No GitHub issue
   was created or changed. Live publication, native relationship creation and interrupted-run
   recovery were not exercised because no disposable repository was available; the deterministic
   publication/replay tests and read-only GraphQL introspection are the evidence instead.
