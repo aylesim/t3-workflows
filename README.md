@@ -103,50 +103,65 @@ flowchart TD
 Both agent steps use `interactionMode: "plan"` and an explicit read-only brief. The workflow never
 writes to the target repository.
 
-### pr-delivery graph
-
-The delivery loop:
+### pr-delivery at a glance
 
 ```mermaid
-flowchart TD
-  A[Start] --> B[Lock PR]
-  B --> C[Read PR]
-  C --> D[Prepare worktree]
-  D --> E[Load memory]
-  E --> F[Inspect CircleCI]
-  F -->|pending| W[Wait]
-  W --> F
-  F -->|infra| R[Retry CI]
-  R --> F
-  F -->|failing| G[Classify]
-  G --> H{Stagnant?}
-  H -->|yes| I[Optional GPT diagnosis]
-  H -->|no| J[DeepSeek correction]
-  I --> J
-  J --> K[Attempt diff]
-  K -->|no change| L[Record no-change]
-  L --> BUDGET{Budget left?}
-  BUDGET -->|yes| F
-  BUDGET -->|no| X[Budget exhausted]
-  K -->|change| M[Commit + push]
-  M --> F
-  G -->|resolved| N[Merge gate]
-  F -->|passing| N
+flowchart LR
+  S([Start]) --> I[Initialize]
+  I --> C[Inspect CircleCI]
+  C -->|failing| X[Correct]
+  X --> C
+  C -->|passing| G[Merge gate]
+  G --> F[Finalize]
+  F --> R([Result])
 ```
 
-The merge and finalization path:
+| Phase | What happens |
+| --- | --- |
+| **Initialize** | Acquire the PR lease, read the PR, prepare the worktree, load memory and resolve skills. |
+| **Inspect CircleCI** | Read the exact head, wait for pending results, retry infrastructure failures. |
+| **Correct** | Classify progress, optionally diagnose, run a fresh DeepSeek session, diff and push. |
+| **Merge gate** | Revalidate checks, reviews, mergeability, documentation and closing references. |
+| **Finalize** | Confirm the merge, verify the merge commit, reconcile issues and clean up safely. |
+
+### pr-delivery correction loop
 
 ```mermaid
 flowchart TD
-  A[Merge gate] -->|blockers| B[Blocked]
-  A -->|merge disabled| C[Ready]
-  A -->|authorized| D[Revalidate]
-  D -->|changed| B
-  D --> E[Merge exact head]
-  E --> F[Confirm merge]
-  F --> G[Post-merge CircleCI]
-  G --> H[Issues + cleanup]
-  H --> I[Result]
+  S([Start]) --> I[Inspect CircleCI]
+  I -->|pending| W[Wait] --> L((Next round))
+  I -->|infra| R[Retry CI] --> L
+  I -->|passing| M[Merge gate]
+  I -->|failing| C[Classify progress]
+  C --> B{Budget left?}
+  B -->|no| X[Budget exhausted]
+  B -->|yes| Q{Stagnant?}
+  Q -->|yes| G[GPT diagnosis] --> D[DeepSeek correction]
+  Q -->|no| D
+  D --> A[Attempt diff]
+  A -->|change| P[Commit + push] --> L
+  A -->|no change| N[Record no-change] --> L
+  L --> I
+```
+
+`Wait`, `Retry CI`, `Commit + push` and a no-change attempt all return through the single
+**Next round** junction, so the loop has one back edge instead of four crossing arrows.
+
+### pr-delivery merge and finalization
+
+```mermaid
+flowchart TD
+  G[Merge gate] --> B{Blockers?}
+  B -->|yes| X[Blocked]
+  B -->|no| A{Authorized?}
+  A -->|no| R[Ready]
+  A -->|yes| V[Revalidate gate]
+  V -->|changed| X
+  V --> M[Merge exact head]
+  M --> C[Confirm merge]
+  C --> P[Post-merge CircleCI]
+  P --> I[Issues + cleanup]
+  I --> D[Result]
 ```
 
 A successful exit code is not enough: the resulting PR state is re-read after the merge.
