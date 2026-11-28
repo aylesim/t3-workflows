@@ -226,7 +226,7 @@ export function combineOutcome(input: {
     }
     return { outcome: stronger, rationale: "Both assessment models agree" };
   }
-  if (input.confidence === "low" || input.contradictions.length > 0) {
+  if (input.confidence === "low" || (input.contradictions.length > 0 && input.confidence !== "high")) {
     return {
       outcome: "assessment-inconclusive",
       rationale: "Assessment confidence is low or the evidence contains unresolved contradictions",

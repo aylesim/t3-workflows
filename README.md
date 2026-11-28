@@ -87,7 +87,7 @@ The result is automation that can be inspected, tested and replayed like softwar
 | Workflow | Purpose | Models | Writes |
 | --- | --- | --- | --- |
 | [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation that passes structured evidence from one model to another. | DeepSeek → GPT | No |
-| [`issue-assess`](workflows/issue-assess.ts) | Read-only assessment of issue readiness, relevance, dependencies and granularity. | DeepSeek, optional GPT | No |
+| [`issue-assess`](workflows/issue-assess-v2.ts) | Read-only assessment of issue readiness, relevance, dependencies and granularity. | DeepSeek, optional GPT | No |
 | [`pr-prepare`](workflows/pr-delivery.ts) | Bring a PR to a verified, merge-ready state. Never merges. | DeepSeek, optional GPT | Worktree only |
 | [`pr-merge`](workflows/pr-delivery.ts) | Deterministically merge a ready PR and verify the integrated commit. No model. | None | GitHub |
 | [`pr-delivery`](workflows/pr-delivery.ts) | Thin composition: `pr-prepare` then `pr-merge`. | DeepSeek, optional GPT | Via children |
@@ -315,9 +315,9 @@ correction receives a compact representation of the attempt history instead of a
 ```text
 workflows/                    T3 workflow definitions (loaded by T3)
   codebase-analysis.ts        read-only DeepSeek -> GPT investigation
-  issue-assess.ts             read-only issue readiness assessment
+  issue-assess-v2.ts          read-only issue readiness assessment (version 2)
   issue-assess/
-    assessment.ts             pure routing, requirements and staleness logic
+    assess-core.ts            pure routing, requirements and staleness logic
     context.ts                read-only GitHub/docs context gathering
   pr-delivery.ts              three definitions: pr-prepare, pr-merge, pr-delivery
   pr-delivery/
@@ -620,10 +620,12 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
 - **Discovery and hot reload:** a new file under `workflows/` became a startable workflow; deleting
   it removed it; title edits were visible without re-linking.
 - **`codebase-analysis`:** a full DeepSeek → GPT → report run completed with a schema-valid result.
-- **`issue-assess`:** 13 deterministic tests pass. Live read-only runs routed #166 (Wayfinder) to
+- **`issue-assess`:** 14 deterministic tests pass. Live read-only runs routed #166 (Wayfinder) to
   `not-implementation-issue`, #355 to `requires-human`, #141 to `needs-info` and #151 to
-  `needs-triage`. Ready issues #343/#347 returned `assessment-inconclusive` because the assessment
-  model turn timed out; no false readiness was claimed and the issues were unchanged.
+  `needs-triage`. A DeepSeek assessment of #343 completed `already-implemented` at high confidence
+  in 103s; an independent GPT-6.2 Sol High assessment via OpenCode completed the same outcome in 74s.
+  Both consulted additional repository documents and tests beyond the initial context bundle. Codex
+  itself was unavailable, so GPT ran through the OpenCode provider.
 - **`pr-prepare` / `pr-merge` decision logic:** 32 local tests pass, including provider-neutral CI
   authority, merge-gate failures, attempt diffs, partial test resolution, lock ownership, cleanup and
   commit/push recovery.

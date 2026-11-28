@@ -9,7 +9,7 @@ import {
   isAssessmentStale,
   routeLabels,
   type Outcome,
-} from "./issue-assess/assessment.ts";
+} from "./issue-assess/assess-core.ts";
 import { gatherContext } from "./issue-assess/context.ts";
 
 const { workflow, step, agent, title, tags, subject, runs } = T3;
@@ -484,7 +484,7 @@ export default workflow(
         project: payload.project,
         model: payload.models.assessment,
         interactionMode: "plan",
-        runtimeMode: payload.agent?.runtimeMode ?? "auto",
+        runtimeMode: payload.agent?.runtimeMode ?? "full-access",
         timeout: payload.agent?.timeout ?? "25 minutes",
         title: `Assess issue #${payload.issue}`,
         returns: AssessmentOutput,
@@ -531,7 +531,7 @@ export default workflow(
             project: payload.project,
             model: payload.models.stronger,
             interactionMode: "plan",
-            runtimeMode: payload.agent?.runtimeMode ?? "auto",
+            runtimeMode: payload.agent?.runtimeMode ?? "full-access",
             timeout: payload.agent?.timeout ?? "25 minutes",
             title: `Stronger review issue #${payload.issue}`,
             returns: AssessmentOutput,

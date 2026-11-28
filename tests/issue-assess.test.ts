@@ -8,7 +8,7 @@ import {
   isAssessmentStale,
   routeLabels,
   selectRelevantPaths,
-} from "../workflows/issue-assess/assessment.ts";
+} from "../workflows/issue-assess/assess-core.ts";
 
 test("ready labels route to agent assessment", () => {
   assert.equal(routeLabels(["ready"]).routing.kind, "ready-for-agent");
@@ -190,4 +190,18 @@ test("document selection is bounded and repository-relative", () => {
   assert.ok(paths.includes("GLOSSARY.md"));
   assert.ok(paths.every((path) => /\.(md|mdx|txt)$/.test(path)));
   assert.equal(paths.length, 4);
+});
+
+test("high confidence with documented contradictions is not forced to inconclusive", () => {
+  const result = combineOutcome({
+    routing: { kind: "ready-for-agent", outcome: "ready", reason: "ready", excluded: false },
+    agentOutcome: "already-implemented",
+    hasOpenPullRequest: false,
+    hasMergedPullRequest: true,
+    explicitOpenDependency: false,
+    decompositionRecommended: false,
+    confidence: "high",
+    contradictions: ["The issue body names a stale .spec.ts path; resolved by the merged PR."],
+  });
+  assert.equal(result.outcome, "already-implemented");
 });

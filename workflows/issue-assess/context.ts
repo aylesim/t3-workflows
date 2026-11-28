@@ -9,7 +9,7 @@ import {
   type ExistingPullRequest,
   type LinkedIssue,
   type RequirementExtraction,
-} from "./assessment.ts";
+} from "./assess-core.ts";
 
 const execFileAsync = promisify(execFile);
 

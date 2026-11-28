@@ -4,8 +4,8 @@
 implementation by an inexpensive coding model. It never creates a worktree, never edits the
 repository, and never writes to GitHub issues, labels, branches or pull requests.
 
-- Definition: `workflows/issue-assess.ts`, version 1
-- Pure routing/requirements/staleness logic: `workflows/issue-assess/assessment.ts`
+- Definition: `workflows/issue-assess-v2.ts`, version 2 (version 1 is retained for journal compatibility)
+- Pure routing/requirements/staleness logic: `workflows/issue-assess/assess-core.ts`
 - Read-only context gathering: `workflows/issue-assess/context.ts`
 - Tests: `tests/issue-assess.test.ts`
 
@@ -46,7 +46,7 @@ repository, and never writes to GitHub issues, labels, branches or pull requests
     "maxCharsPerSource": 6000
   },
   "maxLinkedIssues": 6,
-  "agent": { "timeout": "25 minutes", "runtimeMode": "auto" }
+  "agent": { "timeout": "25 minutes", "runtimeMode": "full-access" }
 }
 ```
 
@@ -64,8 +64,9 @@ and documentation conventions are optional.
    ready-for-human; missing labels route to needs-triage, never to ready.
 4. **Assess with DeepSeek** — only for ready/ready-for-agent issues, in a fresh `plan` session.
    The agent receives the original requirements, selected sources and observed facts.
-5. **Optional stronger review** — only when the first assessment has low confidence, contradictions,
-   unclear relevance or oversized granularity. A disagreement makes the result inconclusive.
+5. **Optional stronger review** — only when the first assessment has low confidence, unresolved
+   contradictions, unclear relevance or oversized granularity. A disagreement makes the result
+   inconclusive.
 6. **Return typed result** — outcome, rationale, requirements, observed facts, sources, dependencies,
    complexity, decomposition, verification feasibility and stale-assessment fields.
 
@@ -88,7 +89,7 @@ complexity, decomposition boundaries, verification feasibility, next action, mod
 review status, limitations and unresolved questions.
 
 Downstream workflows must compare `baseSha`, `issueUpdatedAt` and `issueRevision` before trusting an
-assessment. `assessment.ts` exports `isAssessmentStale` for that check.
+assessment. `assess-core.ts` exports `isAssessmentStale` for that check.
 
 ## Read-only guarantees
 
@@ -104,6 +105,11 @@ agent brief forbids writes and local project checks. Live validation compares th
 - Documentation selection is deterministic and bounded; it cannot replace a complete repository
   review.
 - Agent judgment is not guaranteed; the result separates observed facts from assessment.
+- `runtimeMode: "full-access"` is required in the installed T3/OpenCode build: with `auto`, shell
+  tool calls were created but never started, and the turn timed out. Plan mode and the explicit
+  read-only brief still forbid project changes; use caller policy if stronger isolation is needed.
+- High-confidence assessments may contain documented, resolved contradictions. Those do not force
+  `assessment-inconclusive`; low/medium-confidence contradictions do.
 - Stronger review is optional; when unavailable, unresolved uncertainty remains explicit.
 - Staleness is reported, not enforced: a downstream workflow must reject stale assessments.
 - No `issue-decompose`, `issue-implement`, `issue-triage` or delivery workflow is implemented here.
