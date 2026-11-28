@@ -2185,8 +2185,23 @@ const mergeWorkflow = workflow(
       });
     }
 
+    let preMergeCi: Record<string, unknown> = {
+      state: "unknown",
+      evidence: "missing",
+      head: currentHead,
+      apiOk: false,
+      authority: emptyAuthority(),
+      checks: [],
+    };
     const result = (status: ResultSchemaValue, overrides: Record<string, unknown> = {}) =>
-      makeResult(payload, status, { head: currentHead, baseBranch: base, worktree, worktreePath: worktree.path || null, ...overrides });
+      makeResult(payload, status, {
+        head: currentHead,
+        baseBranch: base,
+        worktree,
+        worktreePath: worktree.path || null,
+        preMergeCi,
+        ...overrides,
+      });
     const blocked = (blockers: string[]) => result("blocked", { blockers, summary: blockers.join("; ") });
 
     const finalize = function* (mergedSha: string, mergedBase: string, alreadyMerged: boolean) {
@@ -2289,6 +2304,14 @@ const mergeWorkflow = workflow(
       }),
     ));
     const observation = observed.observation;
+    preMergeCi = {
+      state: observation.state,
+      evidence: observation.evidence,
+      head: observation.head,
+      apiOk: observation.apiOk,
+      authority: observation.authority,
+      checks: observation.checks,
+    };
     if (observation.state !== "passing") {
       return blocked([`ci-${observation.state}`, ...observation.authority.missing.map((name) => `ci-expected-missing:${name}`)]);
     }

@@ -215,7 +215,7 @@ installed `app.asar`, in addition to the official authoring skill:
 - **A v2 schema can be changed after its runs end, but not while one is unfinished.** Completed v2
   runs do not prevent editing the same `(name, version)`; an active one does.
 
-### Provider-neutral checks in `pr-delivery` v3 (2026-11-28)
+### Provider-neutral checks in the `pr-delivery` family (2026-11-28)
 
 - GitHub check runs expose `app.slug` (`github-actions`, `circleci`) and `details_url`; commit
   statuses expose `context`, `target_url`, `state` and `updated_at`. Both normalize to the same
