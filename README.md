@@ -91,13 +91,23 @@ return their stored value when a run replays after a restart or a durable wait.
 ### codebase-analysis graph
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, sans-serif","fontSize":"15px","primaryColor":"#eef2ff","primaryTextColor":"#1e293b","primaryBorderColor":"#818cf8","lineColor":"#64748b","secondaryColor":"#ecfdf5","tertiaryColor":"#fff7ed"}}}%%
 flowchart TD
-  A[Project + question] --> B[Explore<br/>DeepSeek]
-  B --> C[Findings]
-  C --> D[Analyze<br/>GPT]
-  D --> E[Assessment]
-  E --> F[Report]
-  F --> G[Typed result]
+  A([Project + question]) --> B[Explore repository<br/><b>DeepSeek</b>]
+  B --> C[(Evidence bundle)]
+  C --> D[Verify findings<br/><b>GPT</b>]
+  D --> E[(Assessment)]
+  E --> F[Assemble report]
+  F --> G([Typed answer])
+  classDef input fill:#f1f5f9,stroke:#64748b,color:#0f172a,stroke-width:1.5px
+  classDef agent fill:#ede9fe,stroke:#8b5cf6,color:#3b0764,stroke-width:1.5px
+  classDef data fill:#ecfdf5,stroke:#10b981,color:#064e3b,stroke-width:1.5px
+  classDef output fill:#dbeafe,stroke:#3b82f6,color:#1e3a8a,stroke-width:2px
+  class A input
+  class B,D agent
+  class C,E data
+  class F output
+  class G output
 ```
 
 Both agent steps use `interactionMode: "plan"` and an explicit read-only brief. The workflow never
@@ -106,14 +116,27 @@ writes to the target repository.
 ### pr-delivery at a glance
 
 ```mermaid
-flowchart LR
-  S([Start]) --> I[Initialize]
-  I --> C[Inspect CircleCI]
-  C -->|failing| X[Correct]
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, sans-serif","fontSize":"15px","primaryColor":"#eef2ff","primaryTextColor":"#1e293b","primaryBorderColor":"#818cf8","lineColor":"#64748b","secondaryColor":"#ecfdf5","tertiaryColor":"#fff7ed"}}}%%
+flowchart TD
+  S([Start]) --> I[1 · Initialize]
+  I --> C[2 · Check CircleCI]
+  C -->|code failure| X[3 · Diagnose + correct]
   X --> C
-  C -->|passing| G[Merge gate]
-  G --> F[Finalize]
+  C -->|pending| W[Wait for CircleCI] --> C
+  C -->|infrastructure failure| T[Retry CI] --> C
+  C -->|all checks pass| G[4 · Check merge readiness]
+  G --> F[5 · Finalize delivery]
   F --> R([Result])
+  classDef start fill:#f1f5f9,stroke:#64748b,color:#0f172a,stroke-width:1.5px
+  classDef verify fill:#dbeafe,stroke:#3b82f6,color:#1e3a8a,stroke-width:1.5px
+  classDef work fill:#ede9fe,stroke:#8b5cf6,color:#3b0764,stroke-width:1.5px
+  classDef wait fill:#fef3c7,stroke:#f59e0b,color:#78350f,stroke-width:1.5px
+  classDef finish fill:#dcfce7,stroke:#22c55e,color:#14532d,stroke-width:1.5px
+  class S start
+  class I,C,G verify
+  class X work
+  class W,T wait
+  class F,R finish
 ```
 
 | Phase | What happens |
@@ -127,21 +150,35 @@ flowchart LR
 ### pr-delivery correction loop
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, sans-serif","fontSize":"15px","primaryColor":"#eef2ff","primaryTextColor":"#1e293b","primaryBorderColor":"#818cf8","lineColor":"#64748b","secondaryColor":"#ecfdf5","tertiaryColor":"#fff7ed"}}}%%
 flowchart TD
-  S([Start]) --> I[Inspect CircleCI]
-  I -->|pending| W[Wait] --> L((Next round))
-  I -->|infra| R[Retry CI] --> L
-  I -->|passing| M[Merge gate]
-  I -->|failing| C[Classify progress]
-  C --> B{Budget left?}
-  B -->|no| X[Budget exhausted]
-  B -->|yes| Q{Stagnant?}
-  Q -->|yes| G[GPT diagnosis] --> D[DeepSeek correction]
+  S([New round]) --> I[Check exact PR head in CircleCI]
+  I -->|still running| W[Wait for result] --> L((Check again))
+  I -->|infrastructure error| R[Retry CI within limit] --> L
+  I -->|all required checks pass| M[Continue to merge gate]
+  I -->|code failure| C[Compare failures with prior attempts]
+  C --> B{Correction budget left?}
+  B -->|no| X([Return budget exhausted])
+  B -->|yes| Q{Two corrections<br/>without progress?}
+  Q -->|yes| G[Ask GPT for independent diagnosis]
+  G --> D[Fresh DeepSeek correction session]
   Q -->|no| D
-  D --> A[Attempt diff]
-  A -->|change| P[Commit + push] --> L
-  A -->|no change| N[Record no-change] --> L
+  D --> A[Inspect actual worktree diff]
+  A -->|no meaningful change| N[Record unsuccessful attempt] --> L
+  A -->|relevant change| P[Commit and push] --> L
   L --> I
+  classDef start fill:#f1f5f9,stroke:#64748b,color:#0f172a,stroke-width:1.5px
+  classDef inspect fill:#dbeafe,stroke:#3b82f6,color:#1e3a8a,stroke-width:1.5px
+  classDef wait fill:#fef3c7,stroke:#f59e0b,color:#78350f,stroke-width:1.5px
+  classDef agent fill:#ede9fe,stroke:#8b5cf6,color:#3b0764,stroke-width:1.5px
+  classDef change fill:#dcfce7,stroke:#22c55e,color:#14532d,stroke-width:1.5px
+  classDef stop fill:#fee2e2,stroke:#ef4444,color:#7f1d1d,stroke-width:1.5px
+  class S,L start
+  class I,C,M inspect
+  class W,R wait
+  class G,D agent
+  class A,P,N change
+  class X stop
 ```
 
 `Wait`, `Retry CI`, `Commit + push` and a no-change attempt all return through the single
@@ -150,18 +187,29 @@ flowchart TD
 ### pr-delivery merge and finalization
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, sans-serif","fontSize":"15px","primaryColor":"#eef2ff","primaryTextColor":"#1e293b","primaryBorderColor":"#818cf8","lineColor":"#64748b","secondaryColor":"#ecfdf5","tertiaryColor":"#fff7ed"}}}%%
 flowchart TD
-  G[Merge gate] --> B{Blockers?}
-  B -->|yes| X[Blocked]
-  B -->|no| A{Authorized?}
-  A -->|no| R[Ready]
-  A -->|yes| V[Revalidate gate]
-  V -->|changed| X
-  V --> M[Merge exact head]
-  M --> C[Confirm merge]
-  C --> P[Post-merge CircleCI]
-  P --> I[Issues + cleanup]
-  I --> D[Result]
+  G[Check CI, reviews,<br/>draft state + conflicts] --> B{Any blockers?}
+  B -->|yes| X([Blocked])
+  B -->|no| A{Auto-merge authorized?}
+  A -->|no| R([Ready for human merge])
+  A -->|yes| V[Recheck current PR head]
+  V -->|head changed| X
+  V -->|head matches| M[Merge using expected SHA]
+  M --> C[Confirm GitHub merged state]
+  C --> P[Verify CircleCI on merge commit]
+  P --> I[Reconcile issues + safe cleanup]
+  I --> D([Report delivery status])
+  classDef gate fill:#dbeafe,stroke:#3b82f6,color:#1e3a8a,stroke-width:1.5px
+  classDef decision fill:#fef3c7,stroke:#f59e0b,color:#78350f,stroke-width:1.5px
+  classDef action fill:#ede9fe,stroke:#8b5cf6,color:#3b0764,stroke-width:1.5px
+  classDef success fill:#dcfce7,stroke:#22c55e,color:#14532d,stroke-width:1.5px
+  classDef blocked fill:#fee2e2,stroke:#ef4444,color:#7f1d1d,stroke-width:1.5px
+  class G,V gate
+  class B,A decision
+  class M,C,P,I action
+  class R,D success
+  class X blocked
 ```
 
 A successful exit code is not enough: the resulting PR state is re-read after the merge.
@@ -169,20 +217,28 @@ A successful exit code is not enough: the resulting PR state is re-read after th
 ### Progress and stagnation
 
 ```mermaid
-stateDiagram-v2
-  [*] --> Baseline
-  Baseline --> Resolved: CI passed
-  Baseline --> Failing: code failure
-  Failing --> Progress: failures gone
-  Failing --> NoProgress: same failures
-  Failing --> Regression: prior pass fails
-  Failing --> Inconclusive: evidence incomplete
-  Failing --> Infrastructure: execution failure
-  Progress --> [*]: stagnation reset
-  NoProgress --> [*]: stagnation +1
-  Regression --> [*]: reset; optional diagnosis
-  Inconclusive --> [*]: no stagnation; bounded
-  Infrastructure --> [*]: retry; not a correction
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, sans-serif","fontSize":"15px","primaryColor":"#eef2ff","primaryTextColor":"#1e293b","primaryBorderColor":"#818cf8","lineColor":"#64748b","secondaryColor":"#ecfdf5","tertiaryColor":"#fff7ed"}}}%%
+flowchart TD
+  A[Baseline CI evidence] -->|all required checks pass| R([Resolved])
+  A -->|code failure| F[Compare check identities<br/>and normalized errors]
+  A -->|infrastructure failure| X[Retry within CI limit]
+  F -->|old failures disappear<br/>with comparable evidence| P[Progress]
+  F -->|equivalent failures persist| N[No observable progress]
+  F -->|previously passing check fails| G[Regression]
+  F -->|evidence is incomplete<br/>or incomparable| I[Inconclusive]
+  P --> P1[Reset stagnation count]
+  N --> N1[Increase count<br/>GPT diagnosis at two]
+  G --> G1[Reset count<br/>GPT only if policy allows]
+  I --> I1[Do not change count<br/>use execution budget]
+  X --> X1[Retry CI<br/>no correction attempt]
+  classDef resolved fill:#dcfce7,stroke:#22c55e,color:#14532d,stroke-width:1.5px
+  classDef progress fill:#dbeafe,stroke:#3b82f6,color:#1e3a8a,stroke-width:1.5px
+  classDef caution fill:#fef3c7,stroke:#f59e0b,color:#78350f,stroke-width:1.5px
+  classDef error fill:#fee2e2,stroke:#ef4444,color:#7f1d1d,stroke-width:1.5px
+  class A,F progress
+  class R,P,P1 resolved
+  class N,N1,I,I1 caution
+  class G,G1,X,X1 error
 ```
 
 When reliable test logs exist, identity is `file::test name`; otherwise comparison falls back to
