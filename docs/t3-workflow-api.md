@@ -163,7 +163,7 @@ installed `app.asar`, in addition to the official authoring skill:
   `t3 project add` spawned from inside a step calls back into that same server and fails with
   `RunningServerNoReplyError`. CLI mutations that call the server (project registration) must run
   through an asynchronous exec inside the step effect.
-- **CircleCI reports legacy commit statuses, not check runs.** On ContextNetwork, the commit
+- **CircleCI reports legacy commit statuses, not check runs.** On one private repository, the commit
   check-runs endpoint returns an empty list and `/commits/<sha>/status` carries
   `ci/circleci: <job>`. The status description may contain the `circleci run get <run-id>` command;
   the target URL contains the workflow and job ids. Use both for failure evidence.

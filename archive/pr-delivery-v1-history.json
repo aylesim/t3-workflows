@@ -3,10 +3,10 @@
   "reason": "pr-delivery v1 retired in favour of v2; no v1 run remained active, paused or awaiting recovery",
   "store": [
     {
-      "key": "pr-delivery/v1/aylesim/ContextNetwork#351/state",
+      "key": "pr-delivery/v1/example/private-repo#351/state",
       "value": {
         "version": 1,
-        "repository": "aylesim/ContextNetwork",
+        "repository": "example/private-repo",
         "number": 351,
         "lock": null,
         "stagnation": 0,
@@ -14,8 +14,8 @@
         "lastObservation": null,
         "lastHead": null,
         "worktree": {
-          "path": "~/Aree/Founder/cn-343-persistence",
-          "mainPath": "~/Aree/Founder/ContextNetwork",
+          "path": "~/work/pr-351-worktree",
+          "mainPath": "~/work/private-repo",
           "created": false,
           "projectRegistered": true
         },
@@ -30,9 +30,9 @@
     "status": "completed",
     "pauses": 0,
     "result": {
-      "repository": "aylesim/ContextNetwork",
+      "repository": "example/private-repo",
       "pullRequest": 351,
-      "url": "https://github.com/aylesim/ContextNetwork/pull/351",
+      "url": "https://github.com/example/private-repo/pull/351",
       "status": "blocked",
       "validated": false,
       "head": "3299c8c4fd405449c9f66e991d207b6d8422f4ce",
@@ -85,9 +85,9 @@
       "blockers": [
         "correction-model-unavailable: the agent's turn was stopped: it was not done after 45m"
       ],
-      "memoryKey": "pr-delivery/v1/aylesim/ContextNetwork#351/state",
+      "memoryKey": "pr-delivery/v1/example/private-repo#351/state",
       "historyCount": 0,
-      "worktreePath": "~/Aree/Founder/cn-343-persistence"
+      "worktreePath": "~/work/pr-351-worktree"
     },
     "endedAt": "2026-11-28T15:42:22.358Z"
   }
