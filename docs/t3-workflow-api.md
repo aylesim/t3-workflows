@@ -198,3 +198,19 @@ installed `app.asar`, in addition to the official authoring skill:
   the payload. No workflow logic branches on a provider.
 - Read-only workflows use `interactionMode: "plan"` plus an explicit brief. Plan mode is an
   interaction contract, not a sandbox; do not run untrusted workflows with write-capable modes.
+
+### Versioning and async I/O while correcting `pr-delivery` (2026-11-28)
+
+- **Two versions can be loaded from two files.** `workflow("pr-delivery", { version: 1 }, …)` in
+  `pr-delivery.ts` and `version: 2` in `pr-delivery-v2.ts` coexist; `t3 workflow start pr-delivery`
+  selects the highest version, while the unfinished v1 run keeps its journal and body. Keep v1 in
+  the watched folder until no v1 run is unfinished.
+- **`Effect.tryPromise` accepts an async function and works inside a step.** It was used to await
+  subprocesses without blocking the server. A `step` whose promise rejects pauses the run; expected
+  failures are returned as data instead.
+- **Asynchronous CLI calls avoid the self-call deadlock.** `t3 project add` from a workflow step
+  calls back into the same server. Running it with `execFileSync` times out with
+  `RunningServerNoReplyError`; awaited `execFile` works and the step returns
+  `{ registered: true }`.
+- **A v2 schema can be changed after its runs end, but not while one is unfinished.** Completed v2
+  runs do not prevent editing the same `(name, version)`; an active one does.

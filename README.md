@@ -30,8 +30,9 @@ journaled, and a failed stage pauses the run instead of losing the work before i
 ```text
 workflows/              T3 workflow definitions (one file per workflow)
   codebase-analysis.ts  read-only DeepSeek -> GPT investigation
-  pr-delivery.ts        CircleCI-driven pull request delivery and finalization
-  pr-delivery/logic.ts  pure progress, eligibility and evidence logic (not loaded as a workflow)
+  pr-delivery-v2.ts     corrected CircleCI-driven PR delivery (version 2)
+  pr-delivery.ts        version 1, retained while its unfinished run exists
+  pr-delivery/          pure decision logic and async git integration
 archive/                preserved definitions that T3 must not load
 docs/
   pr-delivery.md        inputs, procedure, memory, decision policy, limitations
@@ -167,7 +168,7 @@ Inputs, the memory structure, merge gates, limitations and a full invocation exa
 The pure decision logic is tested without the T3 runtime:
 
 ```sh
-node --test --experimental-strip-types tests/pr-delivery.logic.test.ts
+node --test --experimental-strip-types tests/pr-delivery.v2.test.ts tests/pr-delivery.logic.test.ts
 ```
 
 ## Status

@@ -4,12 +4,18 @@
 authorized, merges it and finalizes the delivery. It is the first production-oriented workflow in
 this repository.
 
-- Procedure: `workflows/pr-delivery.ts`
-- Pure decision logic: `workflows/pr-delivery/logic.ts`
-- Logic tests: `tests/pr-delivery.logic.test.ts`
+- Procedure (current): `workflows/pr-delivery-v2.ts`, version `2`
+- Procedure (retained for the unfinished run it owns): `workflows/pr-delivery.ts`, version `1`
+- Decision logic: `workflows/pr-delivery/v2-logic.ts`
+- Git/process integration: `workflows/pr-delivery/v2-git.ts`
+- Tests: `tests/pr-delivery.v2.test.ts` (current), `tests/pr-delivery.logic.test.ts` (v1)
+
+T3 requires an unfinished run's body and schemas to stay loadable. Version 1 therefore remains in
+the watched folder until its last run ends. Version 2 is what the CLI starts by default (highest
+version). Remove version 1 only after `t3 workflow list` has no unfinished `pr-delivery` v1 runs.
 
 CircleCI is the authoritative test environment. The workflow never runs the target project's test
-suite locally and never treats missing, pending or skipped evidence as success.
+suite locally and never treats missing, pending, skipped, neutral or stale evidence as success.
 
 ## Inputs
 
@@ -33,6 +39,11 @@ suite locally and never treats missing, pending or skipped evidence as success.
   "objective": "What this PR must achieve",
   "acceptanceCriteria": ["The caller's acceptance decision"],
   "issues": [{ "url": "https://github.com/owner/repo/issues/42", "completes": true }],
+  "verification": {
+    "require": ["ci/circleci: check"],
+    "branchProtection": "none",
+    "reviewsRequired": false
+  },
   "stagnationThreshold": 2,
   "merge": { "authorized": false, "method": "squash" },
   "budgets": {
@@ -44,9 +55,16 @@ suite locally and never treats missing, pending or skipped evidence as success.
     "ciTimeoutMinutes": 35,
     "postMergeTimeoutMinutes": 35
   },
-  "cleanup": { "removeWorktree": true, "deleteRemoteBranch": false },
+  "lock": { "leaseMinutes": 180 },
+  "cleanup": { "removeWorktree": true, "removeAdopted": false, "deleteRemoteBranch": false },
   "comment": { "onIssues": false },
-  "agent": { "runtimeMode": "auto", "timeout": "45 minutes", "diagnoseRegressions": false }
+  "agent": {
+    "runtimeMode": "auto",
+    "timeout": "45 minutes",
+    "diagnoseRegressions": false,
+    "cooldownMinutes": 30
+  },
+  "tdd": { "enabled": false }
 }
 ```
 
@@ -58,6 +76,14 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
 | `worktree` | Optional existing isolated worktree to adopt. It must be clean, on the PR head branch (or detached at the exact head), and at the PR head. Without it, a detached worktree is created at `<main-worktree>-pr-<number>`; an existing path is never overwritten. |
 | `models.correction` | Fresh-session coding model. Required; there is no default model id in the workflow. |
 | `models.diagnosis` | Optional specialist model. When absent or unavailable, the workflow continues with DeepSeek. |
+| `verification.require` | Explicit CircleCI check identities that must execute and pass, for example `["ci/circleci: check"]`. When omitted, every observed CircleCI check is authoritative. A CircleCI failure always blocks, even if GitHub does not mark it required. |
+| `verification.branchProtection` | `"enforced"` or `"none"`. Supply `"none"` on repositories whose protection API is unavailable (for example free private repos). When omitted and the API fails, protection is `unknown` and merge eligibility is blocked. |
+| `verification.reviewsRequired` | Explicit review policy when GitHub cannot expose it. |
+| `cleanup.removeWorktree` | Remove a workflow-created worktree after a confirmed merge. Default `true`. |
+| `cleanup.removeAdopted` | Also remove a caller-supplied worktree. Default `false`; caller-owned resources are preserved. |
+| `cleanup.deleteRemoteBranch` | Pass `--delete-branch` to the authorized merge. Default `false`. |
+| `lock.leaseMinutes` | Ownership lease renewed before mutations. An expired lease is **not** taken over automatically. |
+| `agent.cooldownMinutes` | Persisted diagnosis cooldown after an unavailable specialist. Default `30`. |
 | `issues[].completes` | The caller's decision that this PR completes the issue. The workflow never infers semantic completion from green CI. |
 | `merge.authorized` | Automatic merging is **off** unless this is `true`. |
 | `stagnationThreshold` | Consecutive meaningful corrections with no observable progress before escalation. Default `2`. |
@@ -78,41 +104,47 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
 
 ## Procedure
 
-1. **Acquire the PR lock.** An atomic `T3.store` lease namespaced by repository and PR. A live lease
-   blocks a second run. `onEnd` releases it on completion, block, budget exhaustion or cancel. A
-   stale lease (default 180 minutes) can be taken over; the takeover is recorded as a new run.
+1. **Acquire the PR lock.** An atomic `T3.store` lease namespaced by normalized repository and PR.
+   A live lease blocks a second run. An **expired** lease owned by another run is also not taken
+   over: the run returns `lock-expired-manual-release`, so a person can inspect the worktree before
+   clearing it. `onEnd` releases only the run's own lock.
 2. **Resolve the PR and issues.** `gh` reads the current head, base, draft state, body, merge state
-   and closing references. Missing data blocks; it is never guessed.
-3. **Prepare the worktree.** Verify the exact head, branch, clean status and no unresolved
-   conflicts. Adopt only a clean worktree at the expected head. Register it if needed.
-4. **Resolve skills.** Find `diagnosing-bugs` and `tdd` as `SKILL.md` files in project-local
-   `.agents/skills`, `.opencode/skills`, `.claude/skills`, or the user-level skill folders. Record
-   availability independently of any agent claim.
-5. **Load memory.** Read the state record and all attempt records under the PR's namespace.
-6. **Inspect CircleCI for the exact head.** Read commit statuses (CircleCI reports legacy status
-   contexts on this repository), check runs, and branch-protection requirements. Determine
-   `passing`, `failing`, `pending`, `none` or `unknown`.
+   and closing references. Missing data blocks; it is never guessed. Fork PRs are rejected.
+3. **Prepare the worktree.** Verify that the path belongs to the expected repository (same git
+   common dir), is clean, and is at the exact PR head. A path passed by the caller is adopted only
+   after that verification; a missing default path is created as a detached worktree. An existing
+   default path is never overwritten.
+4. **Resolve skills.** Find `diagnosing-bugs` and `tdd` as `SKILL.md` files in project-local and
+   user-level folders. Availability is verified on disk; agent loading claims are recorded as
+   reported because T3 exposes no skill event.
+5. **Load memory.** Read the state record and attempt records under the v2 PR namespace.
+6. **Inspect CircleCI for the exact head.** Read commit statuses, check runs and protection facts.
+   Require the exact commit metadata; stale statuses are marked unknown. An explicit `require`
+   policy names the authoritative checks. Neutral, skipped, cancelled, pending, unknown and absent
+   results are not execution success.
 7. **Wait or diagnose.** Pending/unknown/none waits with durable `sleep` until the CI deadline.
-   Missing evidence never becomes success. Infrastructure failures rerun the CircleCI workflow a
-   bounded number of times without an LLM.
-8. **Correct.** A fresh agent session receives the PR objective, the compact attempt history, the
-   current failure evidence and the resolved skill paths. The agent edits the worktree and returns a
-   structured result. The workflow inspects the real diff, records a pending attempt **before**
-   pushing, commits and pushes deterministically, then waits for CI on the new head.
-9. **Classify.** Compare failure identities and normalized signatures with the previous verified
-   attempt. Resolved/progress, no observable progress, regression, inconclusive or infrastructure
-   failure. Only meaningful corrections with persistent equivalent failures increment stagnation.
+   Infrastructure failures rerun the CircleCI workflow a bounded number of times without an LLM; a
+   failed retry blocks instead of falling through to a code correction.
+8. **Correct.** A fresh agent session receives the objective, compact memory, current CI evidence
+   and resolved skill paths. The workflow inspects the **attempt diff** (tracked, untracked and
+   deleted files, full-content SHA-256 fingerprint, no index mutation), records a pending attempt,
+   commits and pushes, then waits for CI on the new head.
+9. **Classify.** Compare test identities when reliable logs exist, otherwise check-level evidence.
+   Partial test resolution is progress; unexecuted tests are not resolved; a lint failure that
+   prevents tests cannot resolve prior test failures.
 10. **Escalate once per stagnation episode.** If `models.diagnosis` is configured, a fresh read-only
-    session runs `diagnosing-bugs`; its recommendation is given to the next DeepSeek session. If it
-    is unavailable, the failure is recorded with a cooldown and DeepSeek continues with a
-    reconsideration brief. No waiting on GPT.
-11. **Verify merge eligibility.** Exact head, required checks, branch protection, draft state,
-    conflicts, approvals and stale approvals, documentation changes and closing references.
-12. **Merge only when authorized.** Re-read the head immediately before merging and pass
-    `--match-head-commit <sha>` to `gh pr merge`. No force, no protection bypass.
-13. **Finalize.** Confirm the merge and merge commit, wait for CircleCI on the **merge commit**,
-    reconcile issues, optionally comment, clean up the worktree and branch when safe, and record the
-    final state.
+    session runs `diagnosing-bugs`; its recommendation goes to the next DeepSeek session. If it is
+    unavailable, the failure is persisted with a configurable cooldown and DeepSeek continues with a
+    reconsideration brief.
+11. **Verify merge eligibility.** Exact head, authoritative CircleCI execution, required checks,
+    protection/review policy, draft state, conflicts, mergeability, merge state, approvals for the
+    current commit, accepted documentation obligations and closing references.
+12. **Merge only when authorized.** Re-read the complete gate immediately before merging and pass
+    `--match-head-commit <sha>` to `gh pr merge`. No force, no protection bypass, no `--admin`.
+    Success requires a merged PR, a merge commit and a merge time confirmed by GitHub.
+13. **Finalize.** Wait for CircleCI on the **merge commit**, reconcile issues, optionally comment,
+    and remove only a clean, workflow-owned, integrated worktree. Remote deletion happens only as
+    part of the authorized merge (`--delete-branch`), never by an unconditional follow-up command.
 
 ## Persistent memory
 
@@ -145,14 +177,17 @@ independently.
 
 ## Decision policy
 
-Progress is decided in TypeScript (`workflows/pr-delivery/logic.ts`), not by a model:
+Progress is decided in TypeScript (`workflows/pr-delivery/v2-logic.ts`), not by a model. When both
+observations have reliable, complete test logs, the comparison uses stable test identities
+(`file::test name`); otherwise it falls back to check-level identities:
 
-- **resolved** — every required check passes.
-- **progress** — previously observed failure identities disappear and their checks pass, with no
-  new comparable failures.
+- **resolved** — the authoritative CircleCI checks executed and passed.
+- **progress** — previously observed failures disappear (at test level when comparable, otherwise
+  at check level), with no new comparable failures.
 - **no observable progress** — the same failure identities persist after a meaningful correction.
 - **regression** — a check that passed before now has a new failure.
-- **inconclusive** — pending, missing, skipped, disjoint or otherwise incomparable evidence.
+- **inconclusive** — pending, missing, skipped, stale, disjoint or otherwise incomparable evidence.
+  Unavailable or truncated logs never invent test-level certainty.
 - **infrastructure failure** — the failure evidence is execution, not code.
 
 Skipped or unexecuted checks do not resolve a failure. A different failure set is not automatically
@@ -166,12 +201,16 @@ stagnate.
 The workflow blocks unless all of these hold:
 
 - the validated CI observation is for the current PR head;
-- every required check passed and none is pending, skipped or unknown;
-- the PR is not a draft and has no merge conflicts;
-- the branch is not behind, blocked by protection or missing required approvals;
-- required approvals are for the current head, not an earlier commit;
-- declared documentation changes are present in the diff;
-- closing references exist for issues the caller marked `completes`.
+- every expected CircleCI check executed and passed, even if GitHub does not mark it required;
+- every required check passed and none is pending, skipped, neutral, cancelled, stale or unknown;
+- the CI API and exact-commit metadata were readable;
+- protection and review requirements are known (or explicitly disabled by caller policy);
+- the PR is open, not a draft, and has no merge conflicts; mergeability is `MERGEABLE` and merge
+  state is `CLEAN`;
+- required approvals are `APPROVED` for the current head, not an earlier commit;
+- documentation obligations reported by the correction agent were reviewed and accepted;
+- closing references exist for issues the caller marked `completes` (added before evaluation when
+  automatic merging is authorized).
 
 With `merge.authorized: false`, a fully eligible PR returns `status: "ready"`. Otherwise a missing
 requirement returns `blocked` with the unmet conditions.
@@ -179,28 +218,35 @@ requirement returns `blocked` with the unmet conditions.
 ## Post-merge
 
 A merged PR is not reported as fully validated unless CircleCI passes on the **merge commit**.
-Post-merge CI failure or an unverified integrated commit is reported explicitly; the workflow does
-not revert, push to `main`, deploy, migrate or publish anything. Issue reconciliation preserves
-partially completed issues. Cleanup verifies the merge, clean worktree, unchanged remote head and
-(when the merge method preserves ancestry) that the head is integrated.
+The result distinguishes `merged-validated`, `merged-ci-failed`, `merged-unverified`, `ready`,
+`blocked` and `budget-exhausted`. The workflow does not revert, push to `main`, deploy, migrate or
+publish anything. Issue reconciliation preserves partially completed issues; issue comments are
+idempotent and are skipped when existing comments cannot be inspected. Cleanup removes only a
+clean, workflow-owned worktree whose head is the delivered commit and whose remote branch has not
+advanced. Caller-owned worktrees are preserved unless `cleanup.removeAdopted` is explicitly true.
+Remote branch deletion happens only through the authorized merge (`--delete-branch`).
 
 ## Limitations
 
 - GitHub is the only host currently implemented (`gh`); CircleCI the only CI provider.
 - Pull requests from forks are blocked: the workflow pushes the head branch to `origin`, which is
   correct only for same-repository branches.
-- Branch-protection APIs return 403 on free private repositories. In that case every reported check
-  is treated as required and the GitHub merge state gates approvals.
-- Skill loading is agent-reported; provider events are not exposed to the workflow.
-- A TDD red state is supported by the classification logic (`red-observed`) but the workflow does
-  not yet automate the separate red-test commit; corrections are validated through CircleCI and the
-  correction brief requires regression tests when behaviour changes.
+- Branch-protection APIs return 403 on free private repositories. Callers must then supply
+  `verification.branchProtection: "none"` and `verification.reviewsRequired`; without that policy
+  merge eligibility is blocked with `branch-protection-unknown` / `review-requirements-unknown`.
+- Skill loading is agent-reported; provider events are not exposed to the workflow. Availability is
+  verified on disk.
+- A TDD red state is recognized by the classification logic (`red-observed`), and the correction
+  brief can request a test-only change, but v2 does not yet automate the separate red commit and
+  red-to-green sessions. Existing failing CI tests are the verified red evidence. This remains a
+  correctness limitation for new regression coverage, not a safety blocker.
 - `t3 project add` calls the same server that runs the step. It must be asynchronous; a synchronous
   CLI call deadlocks the server loop and is recorded only as a registration warning.
 - The workflow can only observe provider availability through `agent.try`; it cannot read quota
-  reset times. Diagnosis unavailability uses a fixed 30-minute cooldown.
+  reset times. Diagnosis unavailability uses the persisted, configurable `agent.cooldownMinutes`
+  (default 30).
 - A paused or cancelled run returns its `within` places; this workflow uses a store lease instead,
-  and releases it in `onEnd`.
+  and releases it in `onEnd`. An expired lease requires manual recovery and is never taken over.
 - Runs only advance while the server that started them is alive.
 
 ## Invocation
@@ -223,7 +269,7 @@ the same run.
 ## Tests
 
 ```sh
-node --test --experimental-strip-types tests/pr-delivery.logic.test.ts
+node --test --experimental-strip-types tests/pr-delivery.v2.test.ts tests/pr-delivery.logic.test.ts
 ```
 
 The test file covers the deterministic decision surface: successful CI, progressive resolution,
