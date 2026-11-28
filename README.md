@@ -30,9 +30,13 @@ journaled, and a failed stage pauses the run instead of losing the work before i
 ```text
 workflows/              T3 workflow definitions (one file per workflow)
   codebase-analysis.ts  read-only DeepSeek -> GPT investigation
+  pr-delivery.ts        CircleCI-driven pull request delivery and finalization
+  pr-delivery/logic.ts  pure progress, eligibility and evidence logic (not loaded as a workflow)
 archive/                preserved definitions that T3 must not load
 docs/
+  pr-delivery.md        inputs, procedure, memory, decision policy, limitations
   t3-workflow-api.md    API notes for the installed T3 version
+tests/                  Node tests for pure workflow logic
 AGENTS.md               rules for agents changing this repository
 ```
 
@@ -150,6 +154,22 @@ t3 workflow start codebase-analysis \
   --key "codebase-analysis/auth-strong"
 ```
 
+## `pr-delivery`
+
+Takes an existing pull request to a verified, mergeable state: CircleCI on the exact head,
+persistent attempt memory, deterministic progress and stagnation detection, fresh DeepSeek
+correction sessions, optional GPT diagnosis, exact-head merge when authorized, and post-merge
+finalization. Automatic merging is off by default.
+
+Inputs, the memory structure, merge gates, limitations and a full invocation example are in
+[`docs/pr-delivery.md`](docs/pr-delivery.md).
+
+The pure decision logic is tested without the T3 runtime:
+
+```sh
+node --test --experimental-strip-types tests/pr-delivery.logic.test.ts
+```
+
 ## Status
 
 Validated on T3 Code `v0.1.14-nightly.20261128.5385` on 2026-11-28: the full workflow run and the
@@ -162,5 +182,5 @@ T3 workflows are a Labs feature and their API can change. See
 
 ## Not implemented yet
 
-Feature development, bug fixing, architecture review, refactoring, code review, and PR delivery
-workflows. Add them when a concrete need exists; keep each workflow small and composable.
+Feature development, bug fixing, architecture review, refactoring and code review workflows. Add
+them when a concrete need exists; keep each workflow small and composable.

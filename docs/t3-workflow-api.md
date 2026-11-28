@@ -134,6 +134,54 @@ Runs can also start from triggers: `every`, `daily`, `webhook`, `issues.opened` 
 - Signals sent to a channel before a wait opens are buffered for 7 days by default.
 - `ask`, `wait` and `pullRequests.wait` return `Option`; check `Option.isNone` first.
 
+### Delivery workflow investigation (2026-11-28)
+
+The installed `v0.1.14-nightly.20261128.5385` application bundles
+`workflowAgent-DIrQnAsH.mjs`. Its `AGENT_OPTIONS` and agent implementation were inspected in the
+installed `app.asar`, in addition to the official authoring skill:
+
+- A new `agent` call without `thread` starts a new thread. The runtime may make up to two additional
+  turns in that same thread to repair a missing or invalid structured output; it also retries a
+  crashed turn once. A workflow cannot configure these internal turns through the agent options.
+- The agent primitive returns the structured value and thread reference, not a verified skill-load
+  event. Skill use reported in an agent result is therefore not independently verified by that
+  return value alone. The provider's actual event access and evidence retention require validation.
+- A `within` pool is released when a run pauses or is cancelled. The official skill also warns that
+  a paused or cancelled run can overlap with work still finishing. A pool alone is not a durable
+  exclusive ownership record for a PR. Any store-based lock must address this overlap and recovery;
+  blindly deleting a lock on cancellation is unsafe.
+- The documented `pullRequests.act` interface exposes `mergeMethod`, but not an expected head SHA.
+  The underlying GitHub provider has an expected-head mutation parameter; that does not establish
+  that the workflow primitive exposes it. An exact-head merge needs a separately verified interface.
+- `~/.t3/workflows` points to the main checkout on this machine, not every T3 worktree. A workflow
+  edited in a separate worktree is not loaded by the running desktop server. Do not replace the
+  existing symlink or copy a definition into another checkout without coordinating ownership.
+
+### Verified while building `pr-delivery` (2026-11-28)
+
+- **Synchronous CLI calls deadlock a step.** `execFileSync` blocks the server event loop. A
+  `t3 project add` spawned from inside a step calls back into that same server and fails with
+  `RunningServerNoReplyError`. CLI mutations that call the server (project registration) must run
+  through an asynchronous exec inside the step effect.
+- **CircleCI reports legacy commit statuses, not check runs.** On ContextNetwork, the commit
+  check-runs endpoint returns an empty list and `/commits/<sha>/status` carries
+  `ci/circleci: <job>`. The status description may contain the `circleci run get <run-id>` command;
+  the target URL contains the workflow and job ids. Use both for failure evidence.
+- **Branch protection is unavailable on free private repositories.** GitHub returns 403 for
+  `/branches/<base>/protection...`. The workflow must treat every reported check as required and
+  use the PR merge state rather than assuming protections are absent.
+- **`gh pr merge --match-head-commit <sha>` exists** and gives the exact-head merge guard the
+  workflow primitive does not expose.
+- **`onEnd` runs on completed, stopped, skipped and cancelled runs but not on pause.** It is the
+  right place to release a store lease; a paused run keeps ownership.
+- **Skills are discoverable on disk, but loading is not observable.** Project-local
+  `.agents/skills/<name>/SKILL.md` and user-level folders resolve normally. `agent` returns only
+  the structured value and thread reference, so a workflow can verify availability but only record
+  an agent's loading claim as reported.
+- **`Schema.optional`, not `Schema.Optional`.** Optional struct fields decode to `undefined`.
+- **Step names are global to the run.** A polling loop needs a distinct name per round and poll;
+  reusing `observe` after a retry fails at runtime.
+
 ## Repository-specific decisions
 
 - `~/.t3/workflows` is a **directory symlink** to `workflows/`. T3 watches that path, so edits and
