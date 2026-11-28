@@ -1,19 +1,25 @@
 # pr-delivery
 
-`pr-delivery` takes an **existing** pull request to a verified, mergeable state and, when
-authorized, merges it and finalizes the delivery. It is the first production-oriented workflow in
-this repository.
+`pr-delivery` is a family of three independently executable T3 workflows defined in
+`workflows/pr-delivery.ts`:
 
-- Procedure: `workflows/pr-delivery.ts`, version `3`
-- Decision logic: `workflows/pr-delivery/logic.ts`
-- Provider adapters: `workflows/pr-delivery/ci.ts`
-- Git/process integration: `workflows/pr-delivery/git.ts`
+- **`pr-prepare`** (version 1) brings an existing PR to a verified, merge-ready state. It never
+  merges and releases the PR lease on termination.
+- **`pr-merge`** (version 1) deterministically merges a ready PR, verifies the integrated commit,
+  reconciles issues and cleans up. It invokes no language model. Starting it is the merge
+  authorization.
+- **`pr-delivery`** (version 4) is a thin `T3.invoke` composition: `pr-prepare`, then `pr-merge` when
+  preparation is ready. It acquires no lease of its own.
+
+- Decision logic: `workflows/pr-delivery/engine-logic.ts`
+- Provider adapters: `workflows/pr-delivery/engine-ci.ts`
+- Git/process integration: `workflows/pr-delivery/engine-git.ts`
 - Tests: `tests/pr-delivery.test.ts`, `tests/pr-delivery.ci.test.ts`
 
 Version 1 was retired after its last run ended blocked with no active, paused or awaiting-recovery
 run. Its store state and final run record are preserved in
-`archive/pr-delivery-v1-history.json`. Version 2 was retired after its last active journal
-completed; version 3 is the current definition.
+`archive/pr-delivery-v1-history.json`. Versions 2 and 3 were retired after their journals completed;
+the current family is `pr-prepare` v1, `pr-merge` v1 and `pr-delivery` v4.
 
 Configured CI checks are authoritative. Observations are normalized from GitHub check runs and
 commit statuses; GitHub Actions and CircleCI provide log/retry adapters, and other providers are
@@ -50,7 +56,6 @@ missing, pending, skipped, neutral or stale evidence as success.
     "reviewsRequired": false
   },
   "stagnationThreshold": 2,
-  "merge": { "authorized": false, "method": "squash" },
   "budgets": {
     "corrections": 6,
     "infrastructureRetries": 2,
@@ -92,7 +97,6 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
 | `lock.leaseMinutes` | Ownership lease renewed before mutations. An expired lease is **not** taken over automatically. |
 | `agent.cooldownMinutes` | Persisted diagnosis cooldown after an unavailable specialist. Default `30`. |
 | `issues[].completes` | The caller's decision that this PR completes the issue. The workflow never infers semantic completion from green CI. |
-| `merge.authorized` | Automatic merging is **off** unless this is `true`. |
 | `stagnationThreshold` | Consecutive meaningful corrections with no observable progress before escalation. Default `2`. |
 | `comment.onIssues` | Post one delivery summary per issue. Default `false`. |
 
@@ -148,9 +152,10 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
 11. **Verify merge eligibility.** Exact head, authoritative CI execution, required checks,
     protection/review policy, draft state, conflicts, mergeability, merge state, approvals for the
     current commit, accepted documentation obligations and closing references.
-12. **Merge only when authorized.** Re-read the complete gate immediately before merging and pass
-    `--match-head-commit <sha>` to `gh pr merge`. No force, no protection bypass, no `--admin`.
-    Success requires a merged PR, a merge commit and a merge time confirmed by GitHub.
+12. **Merge in `pr-merge`, not `pr-prepare`.** `pr-merge` revalidates the complete gate immediately
+    before merging and passes `--match-head-commit <sha>` to `gh pr merge`. No force, no protection
+    bypass, no `--admin`. Success requires a merged PR, a merge commit and a merge time confirmed by
+    GitHub. Invoking `pr-merge` is the authorization.
 13. **Finalize.** Wait for the configured CI checks on the **merge commit**, reconcile issues, optionally comment,
     and remove only a clean, workflow-owned, integrated worktree. Remote deletion happens only as
     part of the authorized merge (`--delete-branch`), never by an unconditional follow-up command.
@@ -158,7 +163,7 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
 ## Provider adapters
 
 The decision layer sees one model: `{ name, bucket, provider, executionCommit, viaMerge, stale }`.
-Provider-specific code is confined to `workflows/pr-delivery/ci.ts`.
+Provider-specific code is confined to `workflows/pr-delivery/engine-ci.ts`.
 
 | Provider | Observation | Logs | Retry | Notes |
 | --- | --- | --- | --- | --- |
@@ -207,7 +212,7 @@ independently.
 
 ## Decision policy
 
-Progress is decided in TypeScript (`workflows/pr-delivery/logic.ts`), not by a model. When both
+Progress is decided in TypeScript (`workflows/pr-delivery/engine-logic.ts`), not by a model. When both
 observations have reliable, complete test logs, the comparison uses stable test identities
 (`file::test name`); otherwise it falls back to check-level identities:
 
@@ -242,8 +247,10 @@ The workflow blocks unless all of these hold:
 - closing references exist for issues the caller marked `completes` (added before evaluation when
   automatic merging is authorized).
 
-With `merge.authorized: false`, a fully eligible PR returns `status: "ready"`. Otherwise a missing
-requirement returns `blocked` with the unmet conditions.
+`pr-prepare` returns `status: "ready"` with the verified head and policy. `pr-merge` returns a
+structured blocked result if any requirement is unmet; it never trusts an earlier readiness result
+without revalidation. `pr-delivery` returns the preparation blockers without invoking `pr-merge`
+when preparation is not ready.
 
 ## Post-merge
 
@@ -284,8 +291,19 @@ Remote branch deletion happens only through the authorized merge (`--delete-bran
 ## Invocation
 
 ```sh
+# prepare only
+t3 workflow start pr-prepare \
+  --input '{"project":"/abs/project","worktree":"/abs/worktree","repository":"owner/repo","pullRequest":123,"models":{"correction":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"}}}' \
+  --key "pr-prepare/owner-repo-123-20261128"
+
+# merge independently, using the verified head from preparation
+t3 workflow start pr-merge \
+  --input '{"project":"/abs/project","repository":"owner/repo","pullRequest":123,"expectedHead":"<sha>"}' \
+  --key "pr-merge/owner-repo-123-20261128"
+
+# full delivery
 t3 workflow start pr-delivery \
-  --input '{"project":"/abs/project","worktree":"/abs/worktree","repository":"owner/repo","pullRequest":123,"models":{"correction":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"}},"merge":{"authorized":false}}' \
+  --input '{"project":"/abs/project","worktree":"/abs/worktree","repository":"owner/repo","pullRequest":123,"models":{"correction":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"}}}' \
   --key "pr-delivery/owner-repo-123-20261128"
 ```
 

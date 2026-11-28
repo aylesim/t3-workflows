@@ -32,7 +32,7 @@ import {
   type FailureEvidence,
   type Observation,
   type TestRecord,
-} from "./pr-delivery/logic.ts";
+} from "./pr-delivery/engine-logic.ts";
 import {
   attemptDiff,
   commitAndPush,
@@ -44,16 +44,16 @@ import {
   mainWorktree,
   prDiff,
   sha256,
-} from "./pr-delivery/git.ts";
+} from "./pr-delivery/engine-git.ts";
 import {
   emptyAuthority,
   inspectCi,
   observe,
   readCiConfig,
   retryCheck,
-} from "./pr-delivery/ci.ts";
+} from "./pr-delivery/engine-ci.ts";
 
-const { workflow, step, agent, sleep, title, tags, subject, store } = T3;
+const { workflow, step, agent, invoke, sleep, title, tags, subject, store } = T3;
 
 // ---------------------------------------------------------------------------
 // Payload and result schemas.
@@ -107,12 +107,7 @@ const Payload = Schema.Struct({
   ),
   stagnationThreshold: Schema.optional(Schema.Number),
   lock: Schema.optional(Schema.Struct({ leaseMinutes: Schema.optional(Schema.Number) })),
-  merge: Schema.optional(
-    Schema.Struct({
-      authorized: Schema.optional(Schema.Boolean),
-      method: Schema.optional(Schema.Literals(["merge", "squash", "rebase"])),
-    }),
-  ),
+  method: Schema.optional(Schema.Literals(["merge", "squash", "rebase"])),
   tdd: Schema.optional(Schema.Struct({ enabled: Schema.optional(Schema.Boolean) })),
   cleanup: Schema.optional(
     Schema.Struct({
@@ -439,6 +434,9 @@ const ResultSchema = Schema.Struct({
     "budget-exhausted",
   ]),
   validated: Schema.Boolean,
+  ready: Schema.Boolean,
+  summary: Schema.String,
+  worktree: Schema.NullOr(WorktreeState),
   head: Schema.String,
   baseBranch: Schema.String,
   mergeCommit: Schema.NullOr(Schema.String),
@@ -481,6 +479,15 @@ const ResultSchema = Schema.Struct({
   memoryKey: Schema.String,
   historyCount: Schema.Number,
   worktreePath: Schema.NullOr(Schema.String),
+  prepared: Schema.optional(
+    Schema.Struct({
+      ready: Schema.Boolean,
+      head: Schema.String,
+      base: Schema.String,
+      blockers: Schema.Array(Schema.String),
+      summary: Schema.String,
+    }),
+  ),
 });
 
 // ---------------------------------------------------------------------------
@@ -531,8 +538,6 @@ interface Plan {
   postMergeTimeoutMinutes: number;
   stagnationThreshold: number;
   leaseMinutes: number;
-  mergeAuthorized: boolean;
-  mergeMethod: "merge" | "squash" | "rebase";
   tdd: boolean;
   runtimeMode: string;
   agentTimeout: string;
@@ -560,8 +565,6 @@ function planOf(payload: any): Plan {
     postMergeTimeoutMinutes: numberInRange(payload.budgets?.postMergeTimeoutMinutes, 35, 1, 1440),
     stagnationThreshold: numberInRange(payload.stagnationThreshold, 2, 2, 10),
     leaseMinutes: numberInRange(payload.lock?.leaseMinutes, 180, 15, 1440),
-    mergeAuthorized: payload.merge?.authorized === true,
-    mergeMethod: payload.merge?.method ?? "squash",
     tdd: payload.tdd?.enabled === true,
     runtimeMode: payload.agent?.runtimeMode ?? "auto",
     agentTimeout: payload.agent?.timeout ?? "45 minutes",
@@ -587,6 +590,9 @@ function makeResult(payload: any, status: ResultSchemaValue, overrides: Record<s
     status,
     delivery: status === "merged" ? "merged-unverified" : status,
     validated: false,
+    ready: false,
+    summary: status === "budget-exhausted" ? "Execution budget exhausted." : status === "blocked" ? "Blocked." : "",
+    worktree: null,
     head: "",
     baseBranch: "",
     mergeCommit: null,
@@ -1312,10 +1318,10 @@ async function cleanupWorktree(input: {
 // Workflow.
 // ---------------------------------------------------------------------------
 
-const workflowV3 = workflow(
-  "pr-delivery",
+const prepareWorkflow = workflow(
+  "pr-prepare",
   {
-    version: 3,
+    version: 1,
     payload: Payload,
     returns: ResultSchema,
     onEnd: (payload: any, end: { id: string }) =>
@@ -1337,8 +1343,8 @@ const workflowV3 = workflow(
   },
   Effect.fn(function* (payload, run) {
     const plan = planOf(payload);
-    yield* title(`PR #${payload.pullRequest}: ${payload.repository}`);
-    yield* tags(["pr-delivery"]);
+    yield* title(`PR #${payload.pullRequest}: prepare`);
+    yield* tags(["pr-prepare"]);
     yield* subject(prUrl(payload.repository, payload.pullRequest));
 
     const lock = yield* step("lock", { returns: LockResultSchema }, lockStep(payload, run.id, plan.leaseMinutes));
@@ -1560,12 +1566,18 @@ const workflowV3 = workflow(
         changes: [...new Set(allChanges)],
         historyCount: history.attempts.length + round,
         worktreePath: worktree.path || null,
+        worktree,
         preMergeCi: preMerge(),
         ...overrides,
       });
 
     const blocked = (blockers: string[], status: ResultSchemaValue = "blocked", extra: Record<string, unknown> = {}) =>
-      finish(status, { blockers, delivery: status === "budget-exhausted" ? "budget-exhausted" : "blocked", ...extra });
+      finish(status, {
+        blockers,
+        delivery: status === "budget-exhausted" ? "budget-exhausted" : "blocked",
+        summary: blockers.join("; "),
+        ...extra,
+      });
 
     const owned = (label: string) =>
       step(`owner-${label}`, {
@@ -1597,92 +1609,8 @@ const workflowV3 = workflow(
         : { ok: false, body: read.pr.body, present, detail: edit.stderr };
     };
 
-    // ---- Finalize (shared by the live and already-merged paths) -------------
-
-    const finalize = function* (mergedSha: string, mergedBase: string, alreadyMerged: boolean) {
-      const postStarted = yield* step(`post-clock-${alreadyMerged ? "resume" : "live"}`, {
-        returns: Schema.Struct({ nowMs: Schema.Number }),
-      }, Effect.sync(() => ({ nowMs: Date.now() })));
-      const postDeadline = postStarted.nowMs + plan.postMergeTimeoutMinutes * 60_000;
-      let postObservation: Observation | null = null;
-      let postPoll = 0;
-      while (true) {
-        const observed = yield* step(`post-observe-${alreadyMerged ? "r" : "l"}-${postPoll}`, {
-          returns: ObserveSchema,
-        }, io((signal) => observe({
-          repository: payload.repository,
-          number: payload.pullRequest,
-          sha: mergedSha,
-          base: mergedBase,
-          required: plan.require,
-          providers: plan.providers,
-          includeMergeRef: plan.includeMergeRef,
-          protectionPolicy: plan.protectionPolicy,
-          reviewsPolicy: plan.reviewsPolicy,
-          deadlineMs: postDeadline,
-          timeoutMinutes: plan.postMergeTimeoutMinutes,
-          signal,
-        })));
-        postObservation = observed.observation;
-        if (postObservation.state === "passing" || observed.nowMs > postDeadline) break;
-        yield* sleep(`post-wait-${alreadyMerged ? "r" : "l"}-${postPoll}`, `${plan.ciPollSeconds} seconds`);
-        postPoll += 1;
-      }
-      const validated = postObservation?.state === "passing" && postObservation.authority.executed;
-      const issueResults = yield* step("post-merge-issues", { returns: Schema.Array(IssueSchema) }, io(() =>
-        reconcileIssues({
-          repository: payload.repository,
-          number: payload.pullRequest,
-          mergeSha: mergedSha,
-          issues,
-          comment: plan.commentOnIssues,
-          summary: [
-            "Delivered by the pr-delivery workflow.",
-            "",
-            `Pull request: #${payload.pullRequest}`,
-            `Integrated commit: ${mergedSha}`,
-            `CI on the integrated commit: ${validated ? "passed" : postObservation?.state ?? "unverified"}`,
-            allChangedFiles.length > 0 ? `Changed: ${[...new Set(allChangedFiles)].slice(0, 12).join(", ")}` : "",
-          ].join("\n"),
-        }),
-      ));
-      const cleanup = yield* step("cleanup", { returns: CleanupSchema }, io((signal) =>
-        cleanupWorktree({
-          worktree,
-          branch: initialPr.headRefName,
-          deliveredHead: currentHead,
-          mergeSha: mergedSha,
-          merged: Boolean(mergedSha),
-          authorized: plan.removeWorktree,
-          removeAdopted: plan.removeAdopted,
-          signal,
-        }),
-      ));
-      const delivery = deliveryOutcome(postObservation?.state ?? null, validated);
-      return finish("merged", {
-        delivery,
-        validated,
-        mergeCommit: mergedSha,
-        baseBranch: mergedBase,
-        postMergeCi: postObservation
-          ? {
-              state: postObservation.state,
-              evidence: postObservation.evidence,
-              head: postObservation.head,
-              validated,
-              checks: postObservation.checks,
-            }
-          : null,
-        issues: issueResults,
-        cleanup,
-        blockers: validated
-          ? []
-          : [postObservation?.state === "failing" ? "post-merge-ci-failed" : "post-merge-ci-unverified"],
-      });
-    };
-
-    if (initialPr.state === "MERGED" && initialPr.mergeCommit?.oid) {
-      return yield* finalize(initialPr.mergeCommit.oid, initialPr.baseRefName, true);
+    if (initialPr.state === "MERGED") {
+      return blocked(["pull-request-already-merged"]);
     }
 
     while (true) {
@@ -1822,7 +1750,7 @@ const workflowV3 = workflow(
         const prFiles = yield* step(`pr-diff-${round}-${poll}`, { returns: DiffSchema }, io(() => prDiff(worktree.path, base)));
         const closing = yield* step(`closing-${round}-${poll}`, {
           returns: Schema.Struct({ ok: Schema.Boolean, body: Schema.String, present: Schema.Boolean, detail: Schema.String }),
-        }, io(() => resolveClosingRefs(plan.mergeAuthorized)));
+        }, io(() => resolveClosingRefs(false)));
         if (!closing.ok) return blocked([`closing-reference-check-failed: ${closing.detail}`]);
         if (!closing.present) return blocked(["closing-reference-missing"]);
 
@@ -1847,74 +1775,13 @@ const workflowV3 = workflow(
         if (revalidated.blockers.length > 0) {
           return blocked(revalidated.blockers, "blocked", { head: revalidated.head, baseBranch: revalidated.base });
         }
-        if (!plan.mergeAuthorized) {
-          return finish("ready", { delivery: "ready", head: revalidated.head, baseBranch: revalidated.base });
-        }
-
-        // Revalidate the complete gate immediately before the mutation.
-        const immediately = yield* step(`premerge-${round}-${poll}`, { returns: EligibilitySchema }, io((signal) =>
-          eligibilityFacts({
-            repository: payload.repository,
-            number: payload.pullRequest,
-            expectedHead: currentHead,
-            observation,
-            changedFiles: prFiles.files,
-            documentationRequired,
-            documentationAccepted,
-            closingRefsRequired: issues.some((issue: any) => issue.completes),
-            closingRefsPresent: closing.present,
-            providers: plan.providers,
-            includeMergeRef: plan.includeMergeRef,
-            protectionPolicy: plan.protectionPolicy,
-            reviewsPolicy: plan.reviewsPolicy,
-            signal,
-          }),
-        ));
-        if (immediately.blockers.length > 0) return blocked(immediately.blockers);
-        if (immediately.head !== currentHead || immediately.base !== base) {
-          return blocked(["head-changed-before-merge"]);
-        }
-        const mergeOwner = yield* owned(`before-merge-${round}-${poll}`);
-        if (!mergeOwner.owned) return blocked([`lock-lost:${mergeOwner.holder}`]);
-
-        const merge = yield* step(`merge-${round}-${poll}`, {
-          returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }),
-        }, io(async () => {
-          const method = plan.mergeMethod === "squash" ? "--squash" : plan.mergeMethod === "rebase" ? "--rebase" : "--merge";
-          const args = ["pr", "merge", String(payload.pullRequest), "--repo", payload.repository, method, "--match-head-commit", currentHead];
-          if (plan.deleteRemoteBranch) args.push("--delete-branch");
-          const result = await gh(args);
-          if (result.ok) return { ok: true, detail: "merged" };
-          const after = await readPr(payload.repository, payload.pullRequest);
-          if (after.ok && after.pr.state === "MERGED") return { ok: true, detail: "merged after retry read" };
-          return { ok: false, detail: result.stderr || result.stdout };
-        }));
-        if (!merge.ok) return blocked([`merge-failed: ${merge.detail}`]);
-
-        const confirmed = yield* step("merge-confirm", {
-          returns: Schema.Struct({
-            state: Schema.String,
-            mergeSha: Schema.NullOr(Schema.String),
-            base: Schema.String,
-            head: Schema.String,
-            mergedAt: Schema.NullOr(Schema.String),
-          }),
-        }, io(async () => {
-          const read = await readPr(payload.repository, payload.pullRequest);
-          return read.ok
-            ? {
-                state: read.pr.state,
-                mergeSha: read.pr.mergeCommit?.oid ?? null,
-                base: read.pr.baseRefName,
-                head: read.pr.headRefOid,
-                mergedAt: read.pr.mergedAt,
-              }
-            : { state: "UNKNOWN", mergeSha: null, base, head: currentHead, mergedAt: null };
-        }));
-        if (confirmed.state !== "MERGED" || !confirmed.mergeSha || !confirmed.mergedAt) {
-          return blocked(["merge-not-confirmed"]);
-        }
-        return yield* finalize(confirmed.mergeSha, confirmed.base, false);
+        return finish("ready", {
+          delivery: "ready",
+          ready: true,
+          head: revalidated.head,
+          baseBranch: revalidated.base,
+          summary: `PR is ready to merge at ${revalidated.head}.`,
+        });
       }
 
       if (observation.infrastructure) {
@@ -2192,4 +2059,417 @@ const workflowV3 = workflow(
   }),
 );
 
-export default workflowV3;
+
+// ---------------------------------------------------------------------------
+// pr-merge — deterministic merge and post-merge verification. No model calls.
+// ---------------------------------------------------------------------------
+
+const MergePayload = Schema.Struct({
+  project: Schema.String,
+  repository: Schema.String,
+  pullRequest: Schema.Number,
+  expectedHead: Schema.optional(Schema.String),
+  verification: Schema.optional(
+    Schema.Struct({
+      require: Schema.optional(Schema.Array(Schema.String)),
+      providers: Schema.optional(
+        Schema.Array(Schema.Literals(["github-actions", "circleci", "github-status", "other"])),
+      ),
+      includeMergeRef: Schema.optional(Schema.Boolean),
+      branchProtection: Schema.optional(Schema.Literals(["enforced", "none"])),
+      reviewsRequired: Schema.optional(Schema.Boolean),
+    }),
+  ),
+  worktree: Schema.optional(WorktreeState),
+  issues: Schema.optional(
+    Schema.Array(Schema.Struct({ url: Schema.String, completes: Schema.Boolean })),
+  ),
+  budgets: Schema.optional(
+    Schema.Struct({
+      maxMinutes: Schema.optional(Schema.Number),
+      ciPollSeconds: Schema.optional(Schema.Number),
+      ciTimeoutMinutes: Schema.optional(Schema.Number),
+      postMergeTimeoutMinutes: Schema.optional(Schema.Number),
+    }),
+  ),
+  cleanup: Schema.optional(
+    Schema.Struct({
+      removeWorktree: Schema.optional(Schema.Boolean),
+      removeAdopted: Schema.optional(Schema.Boolean),
+      deleteRemoteBranch: Schema.optional(Schema.Boolean),
+    }),
+  ),
+  comment: Schema.optional(Schema.Struct({ onIssues: Schema.optional(Schema.Boolean) })),
+  lock: Schema.optional(Schema.Struct({ leaseMinutes: Schema.optional(Schema.Number) })),
+  method: Schema.optional(Schema.Literals(["merge", "squash", "rebase"])),
+});
+
+const mergeWorkflow = workflow(
+  "pr-merge",
+  {
+    version: 1,
+    payload: MergePayload,
+    returns: ResultSchema,
+    onEnd: (payload: any, end: { id: string }) =>
+      Effect.gen(function* () {
+        const lockEntry = store.entry(lockKey(payload.repository, payload.pullRequest), LockRecord);
+        yield* lockEntry.update((current) => {
+          const lock = Option.getOrUndefined(current);
+          if (!lock || lock.runId !== end.id) return lock;
+          return undefined;
+        });
+        const stateEntry = store.entry(stateKey(payload.repository, payload.pullRequest), StateSchema);
+        yield* stateEntry.update((current) => {
+          const state = Option.getOrUndefined(current);
+          if (!state || state.lock?.runId !== end.id) return state;
+          return { ...state, lock: null, updatedAt: new Date().toISOString() };
+        });
+      }),
+  },
+  Effect.fn(function* (payload, run) {
+    const plan = {
+      leaseMinutes: numberInRange(payload.lock?.leaseMinutes, 180, 15, 1440),
+      ciPollSeconds: numberInRange(payload.budgets?.ciPollSeconds, 60, 10, 3600),
+      ciTimeoutMinutes: numberInRange(payload.budgets?.ciTimeoutMinutes, 35, 1, 1440),
+      postMergeTimeoutMinutes: numberInRange(payload.budgets?.postMergeTimeoutMinutes, 35, 1, 1440),
+      require: payload.verification?.require ?? [],
+      providers: payload.verification?.providers,
+      includeMergeRef: payload.verification?.includeMergeRef !== false,
+      protectionPolicy: payload.verification?.branchProtection,
+      reviewsPolicy: payload.verification?.reviewsRequired,
+      method: payload.method ?? "squash",
+      deleteRemoteBranch: payload.cleanup?.deleteRemoteBranch === true,
+      removeWorktree: payload.cleanup?.removeWorktree ?? true,
+      removeAdopted: payload.cleanup?.removeAdopted === true,
+      commentOnIssues: payload.comment?.onIssues === true,
+    };
+    const issues = payload.issues ?? [];
+    const lock = yield* step("lock", { returns: LockResultSchema }, lockStep(payload, run.id, plan.leaseMinutes));
+    if (!lock.acquired) {
+      return makeResult(payload, "blocked", {
+        blockers: [lock.expired ? "lock-expired-manual-release" : `lock-held-by:${lock.holder}`],
+        summary: "The PR lease is held by another run.",
+      });
+    }
+    const deadline = lock.nowMs + numberInRange(payload.budgets?.maxMinutes, 30, 5, 240) * 60_000;
+
+    const history = yield* step("history-0", {
+      returns: Schema.Struct({ state: Schema.NullOr(StateSchema), attempts: Schema.Array(AttemptSchema) }),
+    }, readHistoryStep(payload));
+    const worktree = payload.worktree ?? history.state?.worktree ?? {
+      path: "",
+      mainPath: payload.project,
+      created: false,
+      projectRegistered: false,
+    };
+
+    const prRead = yield* step("pr-0", {
+      returns: Schema.Struct({ ok: Schema.Boolean, error: Schema.optional(Schema.String), pr: Schema.optional(PrSchema) }),
+    }, io(() => readPr(payload.repository, payload.pullRequest)));
+    if (!prRead.ok || !prRead.pr) {
+      return makeResult(payload, "blocked", { blockers: [`pr-unreadable: ${prRead.error ?? "unknown"}`], worktree, summary: "The PR could not be read." });
+    }
+    const pr = prRead.pr;
+    let currentHead = pr.headRefOid;
+    const base = pr.baseRefName;
+    if (pr.state === "CLOSED") {
+      return makeResult(payload, "blocked", { blockers: ["pull-request-closed"], head: currentHead, baseBranch: base, worktree, summary: "The PR is closed." });
+    }
+    if (payload.expectedHead && pr.headRefOid !== payload.expectedHead) {
+      return makeResult(payload, "blocked", {
+        blockers: ["head-changed"],
+        head: pr.headRefOid,
+        baseBranch: base,
+        worktree,
+        summary: `Expected head ${payload.expectedHead.slice(0, 10)} but found ${pr.headRefOid.slice(0, 10)}.`,
+      });
+    }
+
+    const result = (status: ResultSchemaValue, overrides: Record<string, unknown> = {}) =>
+      makeResult(payload, status, { head: currentHead, baseBranch: base, worktree, worktreePath: worktree.path || null, ...overrides });
+    const blocked = (blockers: string[]) => result("blocked", { blockers, summary: blockers.join("; ") });
+
+    const finalize = function* (mergedSha: string, mergedBase: string, alreadyMerged: boolean) {
+      const postStarted = yield* step(`post-clock-${alreadyMerged ? "resume" : "live"}`, {
+        returns: Schema.Struct({ nowMs: Schema.Number }),
+      }, Effect.sync(() => ({ nowMs: Date.now() })));
+      const postDeadline = postStarted.nowMs + plan.postMergeTimeoutMinutes * 60_000;
+      let postObservation: Observation | null = null;
+      let postPoll = 0;
+      while (true) {
+        const observed = yield* step(`post-observe-${alreadyMerged ? "r" : "l"}-${postPoll}`, {
+          returns: ObserveSchema,
+        }, io((signal) => observe({
+          repository: payload.repository,
+          number: payload.pullRequest,
+          sha: mergedSha,
+          base: mergedBase,
+          required: plan.require,
+          providers: plan.providers,
+          includeMergeRef: plan.includeMergeRef,
+          protectionPolicy: plan.protectionPolicy,
+          reviewsPolicy: plan.reviewsPolicy,
+          deadlineMs: postDeadline,
+          timeoutMinutes: plan.postMergeTimeoutMinutes,
+          signal,
+        })));
+        postObservation = observed.observation;
+        if (postObservation.state === "passing" || observed.nowMs > postDeadline) break;
+        yield* sleep(`post-wait-${alreadyMerged ? "r" : "l"}-${postPoll}`, `${plan.ciPollSeconds} seconds`);
+        postPoll += 1;
+      }
+      const validated = postObservation?.state === "passing" && postObservation.authority.executed;
+      const issueResults = yield* step("post-merge-issues", { returns: Schema.Array(IssueSchema) }, io(() =>
+        reconcileIssues({
+          repository: payload.repository,
+          number: payload.pullRequest,
+          mergeSha: mergedSha,
+          issues,
+          comment: plan.commentOnIssues,
+          summary: [
+            "Delivered by the pr-delivery workflow.",
+            "",
+            `Pull request: #${payload.pullRequest}`,
+            `Integrated commit: ${mergedSha}`,
+            `CI on the integrated commit: ${validated ? "passed" : postObservation?.state ?? "unverified"}`,
+          ].join("\n"),
+        }),
+      ));
+      const cleanup = yield* step("cleanup", { returns: CleanupSchema }, io((signal) =>
+        cleanupWorktree({
+          worktree,
+          branch: pr.headRefName,
+          deliveredHead: currentHead,
+          mergeSha: mergedSha,
+          merged: Boolean(mergedSha),
+          authorized: plan.removeWorktree,
+          removeAdopted: plan.removeAdopted,
+          signal,
+        }),
+      ));
+      const delivery = deliveryOutcome(postObservation?.state ?? null, validated);
+      return result("merged", {
+        delivery,
+        validated,
+        mergeCommit: mergedSha,
+        baseBranch: mergedBase,
+        postMergeCi: postObservation
+          ? { state: postObservation.state, evidence: postObservation.evidence, head: postObservation.head, validated, checks: postObservation.checks }
+          : null,
+        issues: issueResults,
+        cleanup,
+        blockers: validated ? [] : [postObservation?.state === "failing" ? "post-merge-ci-failed" : "post-merge-ci-unverified"],
+        summary: validated ? `Merged ${mergedSha} and verified the integrated commit.` : `Merged ${mergedSha}; integrated CI is ${postObservation?.state ?? "unverified"}.`,
+      });
+    };
+
+    if (pr.state === "MERGED" && pr.mergeCommit?.oid) {
+      return yield* finalize(pr.mergeCommit.oid, pr.baseRefName, true);
+    }
+
+    const clock = yield* step("clock-0", {
+      returns: Schema.Struct({ nowMs: Schema.Number, expired: Schema.Boolean }),
+    }, Effect.sync(() => ({ nowMs: Date.now(), expired: Date.now() > deadline })));
+    if (clock.expired) return result("budget-exhausted", { blockers: ["execution-budget-exhausted"], summary: "Execution budget exhausted." });
+
+    const observed = yield* step("observe-0", { returns: ObserveSchema }, io((signal) =>
+      observe({
+        repository: payload.repository,
+        number: payload.pullRequest,
+        sha: currentHead,
+        base,
+        required: plan.require,
+        providers: plan.providers,
+        includeMergeRef: plan.includeMergeRef,
+        protectionPolicy: plan.protectionPolicy,
+        reviewsPolicy: plan.reviewsPolicy,
+        deadlineMs: 0,
+        timeoutMinutes: plan.ciTimeoutMinutes,
+        signal,
+      }),
+    ));
+    const observation = observed.observation;
+    if (observation.state !== "passing") {
+      return blocked([`ci-${observation.state}`, ...observation.authority.missing.map((name) => `ci-expected-missing:${name}`)]);
+    }
+
+    const prFiles = worktree.path
+      ? yield* step("pr-diff-0", { returns: DiffSchema }, io(() => prDiff(worktree.path, base)))
+      : { head: currentHead, headMoved: false, files: [] as string[], patch: "", truncated: false, fingerprint: "", dirty: false };
+
+    const closing = yield* step("closing-0", {
+      returns: Schema.Struct({ ok: Schema.Boolean, present: Schema.Boolean, detail: Schema.String }),
+    }, io(async () => {
+      const read = await readPr(payload.repository, payload.pullRequest);
+      if (!read.ok) return { ok: false, present: false, detail: read.error };
+      const needed = issues.filter((issue: any) => issue.completes);
+      const numbers = new Set((read.pr.closingIssuesReferences ?? []).map((issue) => issue.number));
+      const present = needed.every((issue: any) => {
+        const number = Number(issue.url.match(/\/issues\/(\d+)/)?.[1] ?? "0");
+        return numbers.has(number) || new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#${number}\\b`, "i").test(read.pr.body);
+      });
+      if (present || needed.length === 0) return { ok: true, present, detail: present ? "present" : "missing" };
+      const lines = needed
+        .map((issue: any) => Number(issue.url.match(/\/issues\/(\d+)/)?.[1] ?? "0"))
+        .filter((number: number) => number > 0)
+        .map((number: number) => `Closes #${number}`)
+        .filter((line: string) => !read.pr.body.includes(line));
+      if (lines.length === 0) return { ok: true, present: true, detail: "present" };
+      const edit = await gh(["pr", "edit", String(payload.pullRequest), "--repo", payload.repository, "--body-file", "-"], {
+        input: `${read.pr.body.trim()}\n\n${lines.join("\n")}\n`,
+      });
+      return edit.ok ? { ok: true, present: true, detail: "added" } : { ok: false, present, detail: edit.stderr };
+    }));
+    if (!closing.ok) return blocked([`closing-reference-check-failed: ${closing.detail}`]);
+    if (!closing.present) return blocked(["closing-reference-missing"]);
+
+    const eligibility = yield* step("eligibility-0", { returns: EligibilitySchema }, io((signal) =>
+      eligibilityFacts({
+        repository: payload.repository,
+        number: payload.pullRequest,
+        expectedHead: currentHead,
+        observation,
+        changedFiles: prFiles.files,
+        documentationRequired: false,
+        documentationAccepted: true,
+        closingRefsRequired: issues.some((issue: any) => issue.completes),
+        closingRefsPresent: closing.present,
+        providers: plan.providers,
+        includeMergeRef: plan.includeMergeRef,
+        protectionPolicy: plan.protectionPolicy,
+        reviewsPolicy: plan.reviewsPolicy,
+        signal,
+      }),
+    ));
+    if (eligibility.blockers.length > 0) return blocked(eligibility.blockers);
+    if (eligibility.head !== currentHead || eligibility.base !== base) return blocked(["head-changed-before-merge"]);
+
+    const immediately = yield* step("premerge-0", { returns: EligibilitySchema }, io((signal) =>
+      eligibilityFacts({
+        repository: payload.repository,
+        number: payload.pullRequest,
+        expectedHead: currentHead,
+        observation,
+        changedFiles: prFiles.files,
+        documentationRequired: false,
+        documentationAccepted: true,
+        closingRefsRequired: issues.some((issue: any) => issue.completes),
+        closingRefsPresent: closing.present,
+        providers: plan.providers,
+        includeMergeRef: plan.includeMergeRef,
+        protectionPolicy: plan.protectionPolicy,
+        reviewsPolicy: plan.reviewsPolicy,
+        signal,
+      }),
+    ));
+    if (immediately.blockers.length > 0) return blocked(immediately.blockers);
+    if (immediately.head !== currentHead || immediately.base !== base) return blocked(["head-changed-before-merge"]);
+
+    const owner = yield* step("owner-merge", {
+      returns: Schema.Struct({ owned: Schema.Boolean, holder: Schema.String }),
+    }, heartbeatStep(payload, run.id, plan.leaseMinutes));
+    if (!owner.owned) return blocked([`lock-lost:${owner.holder}`]);
+
+    const merge = yield* step("merge-0", {
+      returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }),
+    }, io(async () => {
+      const method = plan.method === "squash" ? "--squash" : plan.method === "rebase" ? "--rebase" : "--merge";
+      const args = ["pr", "merge", String(payload.pullRequest), "--repo", payload.repository, method, "--match-head-commit", currentHead];
+      if (plan.deleteRemoteBranch) args.push("--delete-branch");
+      const merged = await gh(args);
+      if (merged.ok) return { ok: true, detail: "merged" };
+      const after = await readPr(payload.repository, payload.pullRequest);
+      if (after.ok && after.pr.state === "MERGED") return { ok: true, detail: "merged after retry read" };
+      return { ok: false, detail: merged.stderr || merged.stdout };
+    }));
+    if (!merge.ok) return blocked([`merge-failed: ${merge.detail}`]);
+
+    const confirmed = yield* step("merge-confirm", {
+      returns: Schema.Struct({
+        state: Schema.String,
+        mergeSha: Schema.NullOr(Schema.String),
+        base: Schema.String,
+        head: Schema.String,
+        mergedAt: Schema.NullOr(Schema.String),
+      }),
+    }, io(async () => {
+      const read = await readPr(payload.repository, payload.pullRequest);
+      return read.ok
+        ? { state: read.pr.state, mergeSha: read.pr.mergeCommit?.oid ?? null, base: read.pr.baseRefName, head: read.pr.headRefOid, mergedAt: read.pr.mergedAt }
+        : { state: "UNKNOWN", mergeSha: null, base, head: currentHead, mergedAt: null };
+    }));
+    if (confirmed.state !== "MERGED" || !confirmed.mergeSha || !confirmed.mergedAt) return blocked(["merge-not-confirmed"]);
+    currentHead = confirmed.head;
+    return yield* finalize(confirmed.mergeSha, confirmed.base, false);
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// pr-delivery — thin composition of pr-prepare and pr-merge.
+// ---------------------------------------------------------------------------
+
+const deliveryWorkflow = workflow(
+  "pr-delivery",
+  { version: 4, payload: Payload, returns: ResultSchema },
+  Effect.fn(function* (payload) {
+    yield* title(`PR #${payload.pullRequest}: delivery`);
+    yield* tags(["pr-delivery"]);
+
+    const prepared = yield* invoke("prepare", prepareWorkflow, payload);
+    if (prepared.outcome !== "completed") {
+      return makeResult(payload, "blocked", {
+        blockers: [`prepare-${prepared.outcome}: ${prepared.reason ?? "no result"}`],
+        summary: `pr-prepare did not complete: ${prepared.reason ?? prepared.outcome}.`,
+      });
+    }
+    const prep = prepared.value;
+    const preparedSummary = {
+      ready: prep.ready,
+      head: prep.head,
+      base: prep.baseBranch,
+      blockers: prep.blockers,
+      summary: prep.summary,
+    };
+    if (!prep.ready) {
+      return makeResult(payload, prep.status === "budget-exhausted" ? "budget-exhausted" : "blocked", {
+        blockers: prep.blockers,
+        head: prep.head,
+        baseBranch: prep.baseBranch,
+        prepared: preparedSummary,
+        summary: `Preparation did not reach readiness: ${prep.summary}`,
+      });
+    }
+
+    const merged = yield* invoke("merge", mergeWorkflow, {
+      project: payload.project,
+      repository: payload.repository,
+      pullRequest: payload.pullRequest,
+      expectedHead: prep.head,
+      verification: payload.verification,
+      worktree: prep.worktree,
+      issues: payload.issues,
+      budgets: payload.budgets,
+      cleanup: payload.cleanup,
+      comment: payload.comment,
+      lock: payload.lock,
+      method: payload.method,
+    });
+    if (merged.outcome !== "completed") {
+      return makeResult(payload, "blocked", {
+        blockers: [`merge-${merged.outcome}: ${merged.reason ?? "no result"}`],
+        head: prep.head,
+        baseBranch: prep.baseBranch,
+        prepared: preparedSummary,
+        summary: `pr-merge did not complete: ${merged.reason ?? merged.outcome}.`,
+      });
+    }
+    const value = merged.value;
+    return {
+      ...value,
+      prepared: preparedSummary,
+      summary: `${preparedSummary.summary} ${value.summary}`.trim(),
+    };
+  }),
+);
+
+export default [prepareWorkflow, mergeWorkflow, deliveryWorkflow];

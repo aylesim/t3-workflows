@@ -6,8 +6,8 @@ import {
   mergeBlockers,
   type CiAuthority,
   type MergeFacts,
-} from "../workflows/pr-delivery/logic.ts";
-import { classifyProvider, normalizeChecks, retryCheck } from "../workflows/pr-delivery/ci.ts";
+} from "../workflows/pr-delivery/engine-logic.ts";
+import { classifyProvider, normalizeChecks, retryCheck } from "../workflows/pr-delivery/engine-ci.ts";
 
 const NOW = Date.parse("2026-11-28T12:00:00Z");
 

@@ -32,7 +32,9 @@ No custom orchestration engine. No external memory service. No prompt-only autom
     <li><a href="#workflow-graphs">Workflow graphs</a>
       <ul>
         <li><a href="#codebase-analysis-graph">codebase-analysis</a></li>
-        <li><a href="#pr-delivery-graph">pr-delivery</a></li>
+        <li><a href="#pr-prepare-at-a-glance">pr-prepare</a></li>
+        <li><a href="#pr-merge-graph">pr-merge</a></li>
+        <li><a href="#pr-delivery-composition">pr-delivery</a></li>
         <li><a href="#progress-and-stagnation">Progress and stagnation</a></li>
       </ul>
     </li>
@@ -48,6 +50,8 @@ No custom orchestration engine. No external memory service. No prompt-only autom
     <li><a href="#workflows">Workflows</a>
       <ul>
         <li><a href="#codebase-analysis">codebase-analysis</a></li>
+        <li><a href="#pr-prepare">pr-prepare</a></li>
+        <li><a href="#pr-merge">pr-merge</a></li>
         <li><a href="#pr-delivery">pr-delivery</a></li>
       </ul>
     </li>
@@ -81,10 +85,13 @@ The result is automation that can be inspected, tested and replayed like softwar
 | Workflow | Purpose | Models | Writes |
 | --- | --- | --- | --- |
 | [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation that passes structured evidence from one model to another. | DeepSeek → GPT | No |
-| [`pr-delivery`](workflows/pr-delivery.ts) | CI-provider-neutral pull-request delivery: corrections, progress detection, merge gate and post-merge finalization. | DeepSeek, optional GPT | Yes, only in an isolated worktree |
+| [`pr-prepare`](workflows/pr-delivery.ts) | Bring a PR to a verified, merge-ready state. Never merges. | DeepSeek, optional GPT | Worktree only |
+| [`pr-merge`](workflows/pr-delivery.ts) | Deterministically merge a ready PR and verify the integrated commit. No model. | None | GitHub |
+| [`pr-delivery`](workflows/pr-delivery.ts) | Thin composition: `pr-prepare` then `pr-merge`. | DeepSeek, optional GPT | Via children |
 
-Both workflows accept the target project as payload. Repository and branch come from the input;
-model ids are configuration data, not branching logic.
+All workflows accept the target project as payload. Repository and branch come from the input;
+model ids are configuration data, not branching logic. Starting `pr-merge` or `pr-delivery` is the
+authorization to merge; there is no separate merge flag.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -120,7 +127,7 @@ flowchart TD
 Both agent steps use `interactionMode: "plan"` and an explicit read-only brief. The workflow never
 writes to the target repository.
 
-### pr-delivery at a glance
+### pr-prepare at a glance
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
@@ -154,7 +161,7 @@ flowchart TD
 | **Merge gate** | Revalidate checks, reviews, mergeability, documentation and closing references. |
 | **Finalize** | Confirm the merge, verify the merge commit, reconcile issues and clean up safely. |
 
-### pr-delivery correction loop
+### pr-prepare correction loop
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
@@ -191,16 +198,14 @@ flowchart TD
 `Wait`, `Retry CI`, `Commit + push` and a no-change attempt all return through the single
 **Next round** junction, so the loop has one back edge instead of four crossing arrows.
 
-### pr-delivery merge and finalization
+### pr-merge graph
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
 flowchart TD
   G[Check CI, reviews,<br/>draft state + conflicts] --> B{Any blockers?}
   B -->|yes| X([Blocked])
-  B -->|no| A{Auto-merge authorized?}
-  A -->|no| R([Ready for human merge])
-  A -->|yes| V[Recheck current PR head]
+  B -->|no| V[Recheck current PR head]
   V -->|head changed| X
   V -->|head matches| M[Merge using expected SHA]
   M --> C[Confirm GitHub merged state]
@@ -220,6 +225,19 @@ flowchart TD
 ```
 
 A successful exit code is not enough: the resulting PR state is re-read after the merge.
+
+### pr-delivery composition
+
+```mermaid
+flowchart LR
+  S([Start]) --> P[pr-prepare]
+  P -->|ready| M[pr-merge]
+  P -->|blocked| B([Return blockers])
+  M --> R([Delivery result])
+```
+
+`pr-delivery` acquires no lease of its own: each child acquires and releases the shared PR lease.
+`pr-prepare` stops before merge; `pr-merge` revalidates everything from scratch.
 
 ### Progress and stagnation
 
@@ -266,7 +284,7 @@ infrastructure retries and provider-availability failures do not increment the s
 | **Persistent memory** | `T3.store` key-value records namespaced by repository and PR. No external database, RAG system or custom memory service. |
 | **Strategic orchestrator** | Outside this repository for now. Chooses which PRs/issues to work on; workflows stay independent of any one project. |
 
-Agent steps never continue an earlier thread in `pr-delivery`. The workflow owns memory, and each
+Agent steps never continue an earlier thread in `pr-prepare` or `pr-delivery`. The workflow owns memory, and each
 correction receives a compact representation of the attempt history instead of a transcript.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -276,11 +294,11 @@ correction receives a compact representation of the attempt history instead of a
 ```text
 workflows/                    T3 workflow definitions (loaded by T3)
   codebase-analysis.ts        read-only DeepSeek -> GPT investigation
-  pr-delivery.ts              CI-provider-neutral PR delivery (version 3)
+  pr-delivery.ts              three definitions: pr-prepare, pr-merge, pr-delivery
   pr-delivery/
-    logic.ts                  pure progress, merge-gate and cleanup decisions
-    ci.ts                     provider adapters and normalized check observations
-    git.ts                    async Git/process integration
+    engine-logic.ts           pure progress, merge-gate and cleanup decisions
+    engine-ci.ts              provider adapters and normalized check observations
+    engine-git.ts             async Git/process integration
 tests/
   pr-delivery.test.ts         Node tests for pure logic and Git boundaries
   pr-delivery.ci.test.ts      provider-neutral verification tests
@@ -304,7 +322,7 @@ dot-files and folders are ignored by the loader.
 - The **`t3` CLI** installed by T3 Code.
 - **Provider instances** enabled for the models a workflow uses:
   - `codebase-analysis` defaults to `opencode` (DeepSeek) and `codex` (GPT);
-  - `pr-delivery` requires a correction model, for example `opencode`.
+  - `pr-prepare` and `pr-delivery` require a correction model, for example `opencode`.
 - **A registered T3 project** for the target repository. Agent steps accept a project id or an
   absolute folder, but a local folder must already be registered.
 - For `pr-delivery`: an authenticated **`gh`** CLI. GitHub Actions logs and retries use `gh`.
@@ -347,8 +365,9 @@ t3 workflow show <run-id>
 t3 workflow show <run-id> --json
 ```
 
-`pr-delivery` uses one run per PR attempt. Starting a second run while the first holds the PR lease
-returns a structured blocked result instead of touching the same worktree.
+`pr-prepare` and `pr-merge` use the shared PR lease. Starting a second run while the first holds it
+returns a structured blocked result instead of touching the same worktree. `pr-delivery` acquires
+no lease itself; its children do.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -385,19 +404,93 @@ t3 workflow start codebase-analysis \
   --key "codebase-analysis/auth-strong"
 ```
 
+### pr-prepare
+
+Brings an existing PR to a verified, merge-ready state and **never merges**. It owns initialization,
+the worktree, CI observation, corrections, persistent memory, progress/stagnation, optional GPT
+diagnosis and readiness assessment.
+
+```sh
+t3 workflow start pr-prepare \
+  --input '{
+    "project":"/absolute/path/to/registered/project",
+    "worktree":"/absolute/path/to/isolated/worktree",
+    "repository":"owner/repo",
+    "pullRequest":123,
+    "models":{"correction":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"}},
+    "verification":{
+      "require":["ci/circleci: check","test"],
+      "providers":["circleci","github-actions"],
+      "includeMergeRef":true,
+      "branchProtection":"none",
+      "reviewsRequired":false
+    }
+  }' \
+  --key "pr-prepare/owner-repo-123-20261128"
+```
+
+The typed result contains readiness, exact head/base, verification policy and observations,
+blockers, worktree identity/ownership and a summary. The PR lease is released on termination; the
+worktree and memory remain for a later `pr-merge`.
+
+### pr-merge
+
+Deterministic and model-free. It can run without a previous `pr-prepare`, revalidates the complete
+gate, merges with the expected head SHA, confirms GitHub's merge state, verifies the integrated
+commit, reconciles issues, cleans up authorized resources and releases the lease.
+
+Starting `pr-merge` **is** the authorization to merge. Pass `expectedHead` from a preparation result
+to reject unexpected head changes.
+
+```sh
+t3 workflow start pr-merge \
+  --input '{
+    "project":"/absolute/path/to/registered/project",
+    "repository":"owner/repo",
+    "pullRequest":123,
+    "expectedHead":"<verified-head-sha>",
+    "verification":{
+      "require":["ci/circleci: check","test"],
+      "branchProtection":"none",
+      "reviewsRequired":false
+    }
+  }' \
+  --key "pr-merge/owner-repo-123-20261128"
+```
+
+Outcomes distinguish not merged, merged and verified, merged with failed verification, and merged
+with incomplete/unavailable verification.
+
 ### pr-delivery
 
-Takes an **existing** pull request to a verified, mergeable state and, when authorized, merges it
-and finalizes the delivery.
+A thin composition using `T3.invoke`:
 
-- **The configured CI checks are authoritative.** Observations come from GitHub check runs and commit statuses; the workflow never runs the target project's test suite locally.
-- **Exact head.** CI evidence is read for the current PR head; merge uses `--match-head-commit`.
-- **Fresh sessions.** Every correction and diagnosis starts a new T3 thread.
-- **Persistent memory.** Attempts, hypotheses, changes, verified CI outcomes and availability
-  failures are stored in `T3.store`; history is revalidated against the current head.
-- **Deterministic policy.** Progress, stagnation, merge eligibility and cleanup are decided in
-  TypeScript, not by a model.
-- **Safe by default.** Automatic merging is off unless `merge.authorized` is `true`.
+1. invoke `pr-prepare`;
+2. if it is ready, invoke `pr-merge` with the verified head and policy;
+3. otherwise return the preparation blockers;
+4. return the combined delivery result.
+
+It acquires **no lease of its own**; each child owns the shared, version-independent PR lease.
+Selecting `pr-delivery` authorizes the complete process; there is no merge flag and no
+prepare-only mode.
+
+```sh
+t3 workflow start pr-delivery \
+  --input '{
+    "project":"/absolute/path/to/registered/project",
+    "worktree":"/absolute/path/to/isolated/worktree",
+    "repository":"owner/repo",
+    "pullRequest":123,
+    "models":{"correction":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"}},
+    "verification":{
+      "require":["ci/circleci: check","test"],
+      "providers":["circleci","github-actions"],
+      "branchProtection":"none",
+      "reviewsRequired":false
+    }
+  }' \
+  --key "pr-delivery/owner-repo-123-20261128"
+```
 
 Provider-specific work is isolated behind adapters:
 
@@ -407,46 +500,9 @@ Provider-specific work is isolated behind adapters:
 | CircleCI | GitHub commit status / check | `circleci run get` / job output | `circleci workflow rerun --from-failed` |
 | Other commit statuses | GitHub commit status | description only | not supported; reported explicitly |
 
-All providers are normalized into one observation model. A required check must be observed on the
-exact head and pass; a synthetic PR merge commit is accepted for GitHub Actions only when its second
-parent is the head and its base is current.
-
-Minimal invocation:
-
-```sh
-t3 workflow start pr-delivery \
-  --input '{
-    "project":"/absolute/path/to/registered/project",
-    "worktree":"/absolute/path/to/isolated/worktree",
-    "repository":"owner/repo",
-    "pullRequest":123,
-    "models":{
-      "correction":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"}
-    },
-    "verification":{
-      "require":["ci/circleci: check"],
-      "providers":["circleci","github-actions"],
-      "includeMergeRef":true,
-      "branchProtection":"none",
-      "reviewsRequired":false
-    },
-    "merge":{"authorized":false}
-  }' \
-  --key "pr-delivery/owner-repo-123-20261128"
-```
-
-`verification.require` names the checks that must execute and pass, regardless of which provider
-reports them. `verification.providers` optionally limits observation to selected providers
-(`github-actions`, `circleci`, `github-status`, `other`). `includeMergeRef` (default `true`) lets
-GitHub Actions checks on the synthetic PR merge commit count when its second parent is the PR head.
-`branchProtection: "none"` plus `reviewsRequired` is the explicit policy for repositories whose
-protection API is not available, such as free private repositories. Without that policy, unknown
-requirements block merge eligibility instead of being treated as absent.
-
-Full inputs, memory keys, merge gates, failure classification, cleanup rules and limitations are in
-[`docs/pr-delivery.md`](docs/pr-delivery.md).
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+All providers normalize into one observation model. Required checks must be observed on the exact
+head and pass; a synthetic PR merge commit is accepted for GitHub Actions only when its second parent
+is the head and its base is current.
 
 ## Development
 

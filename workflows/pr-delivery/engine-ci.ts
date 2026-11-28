@@ -7,7 +7,7 @@ import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { execAsync, gh } from "./git.ts";
+import { execAsync, gh } from "./engine-git.ts";
 import {
   extractFailures,
   extractTests,
@@ -21,7 +21,7 @@ import {
   type FailureEvidence,
   type Observation,
   type TestRecord,
-} from "./logic.ts";
+} from "./engine-logic.ts";
 
 export type CiProvider = "github-actions" | "circleci" | "github-status" | "other";
 

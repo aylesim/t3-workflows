@@ -23,8 +23,8 @@ import {
   type MergeFacts,
   type Observation,
   type TestRecord,
-} from "../workflows/pr-delivery/logic.ts";
-import { attemptDiff, commitAndPush, inspectWorktree, prDiff } from "../workflows/pr-delivery/git.ts";
+} from "../workflows/pr-delivery/engine-logic.ts";
+import { attemptDiff, commitAndPush, inspectWorktree, prDiff } from "../workflows/pr-delivery/engine-git.ts";
 
 function check(name: string, bucket: CheckResult["bucket"], required = true): CheckResult {
   return { name, bucket, required };
