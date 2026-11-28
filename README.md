@@ -32,6 +32,7 @@ No custom orchestration engine. No external memory service. No prompt-only autom
     <li><a href="#workflow-graphs">Workflow graphs</a>
       <ul>
         <li><a href="#codebase-analysis-graph">codebase-analysis</a></li>
+        <li><a href="#issue-assess-graph">issue-assess</a></li>
         <li><a href="#pr-prepare-at-a-glance">pr-prepare</a></li>
         <li><a href="#pr-merge-graph">pr-merge</a></li>
         <li><a href="#pr-delivery-composition">pr-delivery</a></li>
@@ -50,6 +51,7 @@ No custom orchestration engine. No external memory service. No prompt-only autom
     <li><a href="#workflows">Workflows</a>
       <ul>
         <li><a href="#codebase-analysis">codebase-analysis</a></li>
+        <li><a href="#issue-assess">issue-assess</a></li>
         <li><a href="#pr-prepare">pr-prepare</a></li>
         <li><a href="#pr-merge">pr-merge</a></li>
         <li><a href="#pr-delivery">pr-delivery</a></li>
@@ -85,6 +87,7 @@ The result is automation that can be inspected, tested and replayed like softwar
 | Workflow | Purpose | Models | Writes |
 | --- | --- | --- | --- |
 | [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation that passes structured evidence from one model to another. | DeepSeek → GPT | No |
+| [`issue-assess`](workflows/issue-assess.ts) | Read-only assessment of issue readiness, relevance, dependencies and granularity. | DeepSeek, optional GPT | No |
 | [`pr-prepare`](workflows/pr-delivery.ts) | Bring a PR to a verified, merge-ready state. Never merges. | DeepSeek, optional GPT | Worktree only |
 | [`pr-merge`](workflows/pr-delivery.ts) | Deterministically merge a ready PR and verify the integrated commit. No model. | None | GitHub |
 | [`pr-delivery`](workflows/pr-delivery.ts) | Thin composition: `pr-prepare` then `pr-merge`. | DeepSeek, optional GPT | Via children |
@@ -126,6 +129,24 @@ flowchart TD
 
 Both agent steps use `interactionMode: "plan"` and an explicit read-only brief. The workflow never
 writes to the target repository.
+
+### issue-assess graph
+
+```mermaid
+flowchart TD
+  S([Start]) --> C[Read issue + repository]
+  C --> G[Gather bounded context]
+  G --> L[Route labels]
+  L -->|wayfinder / wontfix / needs-*| D[Deterministic outcome]
+  L -->|ready| A[DeepSeek assessment]
+  A -->|low confidence| B[Optional GPT review]
+  A --> O[Typed result]
+  B --> O
+  D --> O
+```
+
+`issue-assess` never writes to GitHub or the repository, never creates a worktree, and never runs
+target-project checks.
 
 ### pr-prepare at a glance
 
@@ -294,16 +315,22 @@ correction receives a compact representation of the attempt history instead of a
 ```text
 workflows/                    T3 workflow definitions (loaded by T3)
   codebase-analysis.ts        read-only DeepSeek -> GPT investigation
+  issue-assess.ts             read-only issue readiness assessment
+  issue-assess/
+    assessment.ts             pure routing, requirements and staleness logic
+    context.ts                read-only GitHub/docs context gathering
   pr-delivery.ts              three definitions: pr-prepare, pr-merge, pr-delivery
   pr-delivery/
     engine-logic.ts           pure progress, merge-gate and cleanup decisions
     engine-ci.ts              provider adapters and normalized check observations
     engine-git.ts             async Git/process integration
 tests/
+  issue-assess.test.ts        issue routing and staleness tests
   pr-delivery.test.ts         Node tests for pure logic and Git boundaries
   pr-delivery.ci.test.ts      provider-neutral verification tests
 archive/                      definitions and history T3 must not load
 docs/
+  issue-assess.md             assessment inputs, context, outcomes, limitations
   pr-delivery.md              inputs, memory, policy, limitations
   t3-workflow-api.md          verified notes for the installed T3 build
 AGENTS.md                     rules for agents changing this repository
@@ -403,6 +430,33 @@ t3 workflow start codebase-analysis \
   }' \
   --key "codebase-analysis/auth-strong"
 ```
+
+### issue-assess
+
+Read-only assessment of whether an issue is sufficiently defined, still relevant, appropriately
+sized and ready for an inexpensive coding model. It retrieves the issue, labels, comments, linked
+issues, PRs, base commit and a bounded set of repository documentation; then routes deterministic
+labels and runs a fresh DeepSeek assessment only for `ready`/`ready-for-agent` issues. An optional
+stronger model reviews low-confidence or contradictory assessments.
+
+```sh
+t3 workflow start issue-assess \
+  --input '{
+    "project":"/absolute/path/to/registered/project",
+    "repository":"owner/repo",
+    "issue":42,
+    "models":{
+      "assessment":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"},
+      "stronger":{"instanceId":"codex","model":"gpt-6.2-sol","options":[{"id":"reasoningEffort","value":"high"}]}
+    }
+  }' \
+  --key "issue-assess/owner-repo-42-20261128"
+```
+
+`stronger` is optional and is used only when the first assessment reports low confidence,
+contradictory evidence or substantial architectural uncertainty. The result includes the assessed
+base SHA and issue revision so downstream workflows can reject stale assessments. Details and
+outcome semantics are in [`docs/issue-assess.md`](docs/issue-assess.md).
 
 ### pr-prepare
 
@@ -509,7 +563,7 @@ is the head and its base is current.
 Run the local decision tests:
 
 ```sh
-node --test --experimental-strip-types tests/pr-delivery.test.ts tests/pr-delivery.ci.test.ts
+node --test --experimental-strip-types tests/issue-assess.test.ts tests/pr-delivery.test.ts tests/pr-delivery.ci.test.ts
 ```
 
 The tests use temporary disposable Git repositories for diff, fingerprint, worktree-identity and
@@ -566,6 +620,10 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
 - **Discovery and hot reload:** a new file under `workflows/` became a startable workflow; deleting
   it removed it; title edits were visible without re-linking.
 - **`codebase-analysis`:** a full DeepSeek → GPT → report run completed with a schema-valid result.
+- **`issue-assess`:** 13 deterministic tests pass. Live read-only runs routed #166 (Wayfinder) to
+  `not-implementation-issue`, #355 to `requires-human`, #141 to `needs-info` and #151 to
+  `needs-triage`. Ready issues #343/#347 returned `assessment-inconclusive` because the assessment
+  model turn timed out; no false readiness was claimed and the issues were unchanged.
 - **`pr-prepare` / `pr-merge` decision logic:** 32 local tests pass, including provider-neutral CI
   authority, merge-gate failures, attempt diffs, partial test resolution, lock ownership, cleanup and
   commit/push recovery.
