@@ -4,16 +4,16 @@
 authorized, merges it and finalizes the delivery. It is the first production-oriented workflow in
 this repository.
 
-- Procedure: `workflows/pr-delivery-v3.ts`, version `3`
-- Decision logic: `workflows/pr-delivery/v3-logic.ts`
-- Provider adapters: `workflows/pr-delivery/v3-ci.ts`
+- Procedure: `workflows/pr-delivery.ts`, version `3`
+- Decision logic: `workflows/pr-delivery/logic.ts`
+- Provider adapters: `workflows/pr-delivery/ci.ts`
 - Git/process integration: `workflows/pr-delivery/git.ts`
-- Tests: `tests/pr-delivery.test.ts`, `tests/pr-delivery.v3.test.ts`
+- Tests: `tests/pr-delivery.test.ts`, `tests/pr-delivery.ci.test.ts`
 
 Version 1 was retired after its last run ended blocked with no active, paused or awaiting-recovery
 run. Its store state and final run record are preserved in
-`archive/pr-delivery-v1-history.json`. Version 2 remains loadable only while its active journal
-needs it; version 3 is the current definition.
+`archive/pr-delivery-v1-history.json`. Version 2 was retired after its last active journal
+completed; version 3 is the current definition.
 
 Configured CI checks are authoritative. Observations are normalized from GitHub check runs and
 commit statuses; GitHub Actions and CircleCI provide log/retry adapters, and other providers are
@@ -158,7 +158,7 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
 ## Provider adapters
 
 The decision layer sees one model: `{ name, bucket, provider, executionCommit, viaMerge, stale }`.
-Provider-specific code is confined to `workflows/pr-delivery/v3-ci.ts`.
+Provider-specific code is confined to `workflows/pr-delivery/ci.ts`.
 
 | Provider | Observation | Logs | Retry | Notes |
 | --- | --- | --- | --- | --- |
@@ -207,7 +207,7 @@ independently.
 
 ## Decision policy
 
-Progress is decided in TypeScript (`workflows/pr-delivery/v3-logic.ts`), not by a model. When both
+Progress is decided in TypeScript (`workflows/pr-delivery/logic.ts`), not by a model. When both
 observations have reliable, complete test logs, the comparison uses stable test identities
 (`file::test name`); otherwise it falls back to check-level identities:
 
@@ -301,7 +301,7 @@ the same run.
 ## Tests
 
 ```sh
-node --test --experimental-strip-types tests/pr-delivery.test.ts tests/pr-delivery.v3.test.ts
+node --test --experimental-strip-types tests/pr-delivery.test.ts tests/pr-delivery.ci.test.ts
 ```
 
 The test file covers the deterministic decision surface: successful CI, progressive resolution,

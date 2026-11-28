@@ -81,7 +81,7 @@ The result is automation that can be inspected, tested and replayed like softwar
 | Workflow | Purpose | Models | Writes |
 | --- | --- | --- | --- |
 | [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation that passes structured evidence from one model to another. | DeepSeek → GPT | No |
-| [`pr-delivery`](workflows/pr-delivery-v3.ts) | CI-provider-neutral pull-request delivery: corrections, progress detection, merge gate and post-merge finalization. | DeepSeek, optional GPT | Yes, only in an isolated worktree |
+| [`pr-delivery`](workflows/pr-delivery.ts) | CI-provider-neutral pull-request delivery: corrections, progress detection, merge gate and post-merge finalization. | DeepSeek, optional GPT | Yes, only in an isolated worktree |
 
 Both workflows accept the target project as payload. Repository and branch come from the input;
 model ids are configuration data, not branching logic.
@@ -276,8 +276,7 @@ correction receives a compact representation of the attempt history instead of a
 ```text
 workflows/                    T3 workflow definitions (loaded by T3)
   codebase-analysis.ts        read-only DeepSeek -> GPT investigation
-  pr-delivery-v3.ts           CI-provider-neutral PR delivery (version 3)
-  pr-delivery.ts              version 2, retained while its active run needs it
+  pr-delivery.ts              CI-provider-neutral PR delivery (version 3)
   pr-delivery/
     logic.ts                  pure progress, merge-gate and cleanup decisions
     git.ts                    async Git/process integration
@@ -452,7 +451,7 @@ Full inputs, memory keys, merge gates, failure classification, cleanup rules and
 Run the local decision tests:
 
 ```sh
-node --test --experimental-strip-types tests/pr-delivery.test.ts tests/pr-delivery.v3.test.ts
+node --test --experimental-strip-types tests/pr-delivery.test.ts tests/pr-delivery.ci.test.ts
 ```
 
 The tests use temporary disposable Git repositories for diff, fingerprint, worktree-identity and

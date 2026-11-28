@@ -1,4 +1,4 @@
-// Decision logic for pr-delivery. Pure and deterministic: no T3, Effect or
+// Decision logic for pr-delivery (provider-independent verification). Pure and deterministic: no T3, Effect or
 // I/O. The v2 workflow keeps CircleCI authority, test-level progress, merge
 // requirements and cleanup safety here so they are unit-testable.
 
@@ -25,6 +25,15 @@ export interface CheckResult {
   description?: string;
   url?: string;
   stale?: boolean;
+  provider?: string;
+  viaMerge?: boolean;
+}
+
+export interface CiProviderCheck extends CheckResult {
+  provider: string;
+  executionCommit: string;
+  viaMerge: boolean;
+  externalId?: string;
 }
 
 export interface FailureEvidence {
@@ -50,6 +59,7 @@ export interface CiAuthority {
   observed: string[];
   failed: string[];
   missing: string[];
+  providers: string[];
   executed: boolean;
   passing: boolean;
 }
@@ -340,9 +350,9 @@ export function mergeBlockers(facts: MergeFacts): string[] {
   if (facts.validatedHead !== facts.expectedHead) blockers.push("ci-head-mismatch");
   if (!facts.ciApiOk) blockers.push("ci-api-failed");
   if (facts.ciState !== "passing") blockers.push(`ci-${facts.ciState}`);
-  if (!facts.authority.executed) blockers.push("circleci-not-executed");
-  for (const name of facts.authority.missing) blockers.push(`circleci-expected-missing:${name}`);
-  for (const name of facts.authority.failed) blockers.push(`circleci-failed:${name}`);
+  if (!facts.authority.executed) blockers.push("ci-not-executed");
+  for (const name of facts.authority.missing) blockers.push(`ci-expected-missing:${name}`);
+  for (const name of facts.authority.failed) blockers.push(`ci-failed:${name}`);
   if (facts.protection === "unknown") blockers.push("branch-protection-unknown");
   if (facts.reviewsRequired === "unknown") blockers.push("review-requirements-unknown");
   if (facts.reviewsRequired === true && facts.reviewDecision !== "APPROVED") {

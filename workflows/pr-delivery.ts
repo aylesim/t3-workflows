@@ -1,14 +1,12 @@
-// pr-delivery — CircleCI-driven delivery procedure, version 2.
-// Version 1 was retired after its last run ended; this implementation keeps the
-// merge gate fail-closed, compares attempt diffs, and owns a version-independent
-// PR lock.
+// pr-delivery — CI-provider-neutral delivery procedure, version 3.
+// Check observations come from GitHub check runs and commit statuses; CircleCI and
+// GitHub Actions only provide log retrieval and retry capabilities.
 //
 // Start:
 //   t3 workflow start pr-delivery --input '<json>' --key "<unique>"
 // The highest version is used by the CLI.
 
-import { existsSync, readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -25,12 +23,10 @@ import {
   prLockKey,
   mergeBlockers,
   normalizeRepository,
-  parseCircleCiIds,
   reconcileUpdate,
   redactSecrets,
   shouldRequestDiagnosis,
   type CheckResult,
-  type CiAuthority,
   type CiRequirements,
   type Classification,
   type FailureEvidence,
@@ -49,6 +45,13 @@ import {
   prDiff,
   sha256,
 } from "./pr-delivery/git.ts";
+import {
+  emptyAuthority,
+  inspectCi,
+  observe,
+  readCiConfig,
+  retryCheck,
+} from "./pr-delivery/ci.ts";
 
 const { workflow, step, agent, sleep, title, tags, subject, store } = T3;
 
@@ -83,6 +86,10 @@ const Payload = Schema.Struct({
   verification: Schema.optional(
     Schema.Struct({
       require: Schema.optional(Schema.Array(Schema.String)),
+      providers: Schema.optional(
+        Schema.Array(Schema.Literals(["github-actions", "circleci", "github-status", "other"])),
+      ),
+      includeMergeRef: Schema.optional(Schema.Boolean),
       branchProtection: Schema.optional(Schema.Literals(["enforced", "none"])),
       reviewsRequired: Schema.optional(Schema.Boolean),
     }),
@@ -134,6 +141,8 @@ const CheckSchema = Schema.Struct({
   description: Schema.optional(Schema.String),
   url: Schema.optional(Schema.String),
   stale: Schema.optional(Schema.Boolean),
+  provider: Schema.optional(Schema.String),
+  viaMerge: Schema.optional(Schema.Boolean),
 });
 
 const FailureSchema = Schema.Struct({
@@ -159,6 +168,7 @@ const AuthoritySchema = Schema.Struct({
   observed: Schema.Array(Schema.String),
   failed: Schema.Array(Schema.String),
   missing: Schema.Array(Schema.String),
+  providers: Schema.optional(Schema.Array(Schema.String)),
   executed: Schema.Boolean,
   passing: Schema.Boolean,
 });
@@ -533,6 +543,8 @@ interface Plan {
   deleteRemoteBranch: boolean;
   commentOnIssues: boolean;
   require: string[];
+  providers?: string[];
+  includeMergeRef: boolean;
   protectionPolicy: "enforced" | "none" | undefined;
   reviewsPolicy: boolean | undefined;
 }
@@ -560,6 +572,8 @@ function planOf(payload: any): Plan {
     deleteRemoteBranch: payload.cleanup?.deleteRemoteBranch === true,
     commentOnIssues: payload.comment?.onIssues === true,
     require: Array.isArray(payload.verification?.require) ? payload.verification.require : [],
+    providers: Array.isArray(payload.verification?.providers) ? payload.verification.providers : undefined,
+    includeMergeRef: payload.verification?.includeMergeRef !== false,
     protectionPolicy: payload.verification?.branchProtection,
     reviewsPolicy: payload.verification?.reviewsRequired,
   };
@@ -612,20 +626,8 @@ function makeResult(payload: any, status: ResultSchemaValue, overrides: Record<s
 
 type ResultSchemaValue = "merged" | "ready" | "blocked" | "budget-exhausted";
 
-function emptyAuthority(): CiAuthority {
-  return { expected: [], observed: [], failed: [], missing: [], executed: false, passing: false };
-}
-
-function jsonOf<T>(text: string): T | undefined {
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    return undefined;
-  }
-}
-
 // ---------------------------------------------------------------------------
-// GitHub / CircleCI reads.
+// GitHub reads.
 // ---------------------------------------------------------------------------
 
 interface PullRequestData {
@@ -664,375 +666,6 @@ async function readPr(repository: string, number: number): Promise<{ ok: true; p
   }
 }
 
-interface StatusEntry {
-  context: string;
-  state: string;
-  description?: string;
-  target_url?: string;
-  updated_at?: string;
-}
-
-interface CheckRunEntry {
-  name: string;
-  status: string;
-  conclusion: string | null;
-  details_url?: string;
-  completed_at?: string;
-  output?: { title?: string; summary?: string; text?: string };
-}
-
-function bucketOfStatus(state: string): CheckResult["bucket"] {
-  if (state === "success") return "pass";
-  if (state === "failure" || state === "error") return "fail";
-  if (state === "pending") return "pending";
-  return "unknown";
-}
-
-function bucketOfRun(run: CheckRunEntry): CheckResult["bucket"] {
-  if (run.status !== "completed") return "pending";
-  switch (run.conclusion) {
-    case "success":
-      return "pass";
-    case "neutral":
-      return "skip";
-    case "failure":
-    case "timed_out":
-    case "action_required":
-    case "startup_failure":
-      return "fail";
-    case "cancelled":
-      return "cancel";
-    case "skipped":
-    case "stale":
-      return "skip";
-    default:
-      return "unknown";
-  }
-}
-
-async function commitCommittedAt(repository: string, sha: string): Promise<number | null> {
-  const result = await gh(["api", `repos/${repository}/commits/${sha}`]);
-  if (!result.ok) return null;
-  try {
-    const data = JSON.parse(result.stdout) as { commit?: { committer?: { date?: string } } };
-    const date = data.commit?.committer?.date;
-    return date ? Date.parse(date) : null;
-  } catch {
-    return null;
-  }
-}
-
-interface ProtectionFacts {
-  protection: "enforced" | "none" | "unknown";
-  contexts: string[] | null;
-  reviewsRequired: boolean | "unknown";
-  notes: string[];
-}
-
-async function protectionFacts(
-  repository: string,
-  base: string,
-  policy: "enforced" | "none" | undefined,
-  reviewsPolicy: boolean | undefined,
-): Promise<ProtectionFacts> {
-  const notes: string[] = [];
-  const status = await gh(["api", `repos/${repository}/branches/${base}/protection/required_status_checks`]);
-  let protection: "enforced" | "none" | "unknown";
-  let contexts: string[] | null = null;
-  if (status.ok) {
-    protection = "enforced";
-    try {
-      const data = jsonOf<{ contexts?: string[]; checks?: Array<{ context: string }> }>(status.stdout) ?? {};
-      contexts = [...new Set([...(data.contexts ?? []), ...(data.checks ?? []).map((item) => item.context)])];
-    } catch {
-      protection = "unknown";
-      notes.push("branch protection response was not valid JSON");
-    }
-  } else if (status.status === 404) {
-    protection = "none";
-  } else {
-    protection = "unknown";
-    notes.push(`branch protection is unavailable (${status.status ?? "network"}); caller policy is required`);
-  }
-  if (policy) {
-    protection = policy;
-    if (policy === "none") contexts = null;
-  }
-
-  let reviews: boolean | "unknown";
-  if (reviewsPolicy !== undefined) {
-    reviews = reviewsPolicy;
-  } else if (protection === "none") {
-    reviews = false;
-  } else if (protection === "unknown") {
-    reviews = "unknown";
-  } else {
-    const required = await gh(["api", `repos/${repository}/branches/${base}/protection/required_pull_request_reviews`]);
-    reviews = required.ok ? true : required.status === 404 ? false : "unknown";
-    if (reviews === "unknown") notes.push("required review policy is unavailable");
-  }
-  return { protection, contexts, reviewsRequired: reviews, notes };
-}
-
-interface CiFacts {
-  ok: boolean;
-  checks: CheckResult[];
-  failures: FailureEvidence[];
-  tests: TestRecord[];
-  testsComplete: boolean;
-  authority: CiAuthority;
-  requirements: CiRequirements;
-  infrastructure: boolean;
-  evidence: "complete" | "partial" | "missing";
-  notes: string[];
-  error?: string;
-}
-
-function circleCiToken(): string | undefined {
-  const fromEnv = process.env.CIRCLE_TOKEN ?? process.env.CIRCLECI_TOKEN;
-  if (fromEnv) return fromEnv;
-  const file = join(homedir(), ".circleci", "api-token");
-  if (existsSync(file)) {
-    try {
-      const value = readFileSync(file, "utf8").trim();
-      if (value) return value;
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
-}
-
-async function circleCi(args: string[], signal: AbortSignal): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-  const token = circleCiToken();
-  if (!token) return { ok: false, stdout: "", stderr: "no CircleCI token" };
-  return execAsync("circleci", args, { env: { CIRCLE_TOKEN: token }, timeout: 120_000, signal });
-}
-
-async function gatherEvidence(check: CheckResult, run: CheckRunEntry | undefined, signal: AbortSignal) {
-  const ids = parseCircleCiIds(check.url, check.description);
-  const parts: string[] = [];
-  if (check.description) parts.push(check.description);
-  if (run?.output?.summary) parts.push(run.output.summary);
-  if (run?.output?.text) parts.push(run.output.text);
-  let logRef = check.url ?? "";
-  if (ids.runId) {
-    logRef = `circleci:run/${ids.runId}`;
-    const report = await circleCi(["run", "get", ids.runId, "--failure-report"], signal);
-    if (report.ok && report.stdout) parts.push(report.stdout.slice(-12_000));
-    else if (report.stderr) parts.push(report.stderr.slice(0, 500));
-  }
-  if (ids.jobId && parts.join("\n").length < 500) {
-    const output = await circleCi(["job", "output", "list", ids.jobId], signal);
-    if (output.ok && output.stdout) {
-      logRef = logRef || `circleci:job/${ids.jobId}`;
-      parts.push(output.stdout.slice(-12_000));
-    }
-  }
-  const text = redactSecrets(parts.join("\n")).slice(-20_000);
-  return { ids, text, logRef };
-}
-
-async function inspectCi(input: {
-  repository: string;
-  sha: string;
-  base: string;
-  required: string[];
-  protectionPolicy: "enforced" | "none" | undefined;
-  reviewsPolicy: boolean | undefined;
-  signal: AbortSignal;
-}): Promise<CiFacts> {
-  const notes: string[] = [];
-  const protection = await protectionFacts(input.repository, input.base, input.protectionPolicy, input.reviewsPolicy);
-  notes.push(...protection.notes);
-
-  const statusResult = await gh(["api", `repos/${input.repository}/commits/${input.sha}/status?per_page=100`]);
-  const runsResult = await gh(["api", `repos/${input.repository}/commits/${input.sha}/check-runs?per_page=100`]);
-  if (!statusResult.ok && !runsResult.ok) {
-    return {
-      ok: false,
-      checks: [],
-      failures: [],
-      tests: [],
-      testsComplete: false,
-      authority: emptyAuthority(),
-      requirements: { protection: protection.protection, reviewsRequired: protection.reviewsRequired },
-      infrastructure: false,
-      evidence: "missing",
-      notes,
-      error: "both GitHub status endpoints failed",
-    };
-  }
-  const statuses = statusResult.ok ? jsonOf<{ statuses?: StatusEntry[] }>(statusResult.stdout)?.statuses ?? [] : [];
-  const runs = runsResult.ok ? jsonOf<{ check_runs?: CheckRunEntry[] }>(runsResult.stdout)?.check_runs ?? [] : [];
-  if (!statusResult.ok) notes.push("commit statuses could not be read");
-  if (!runsResult.ok) notes.push("check runs could not be read");
-
-  const committedAt = await commitCommittedAt(input.repository, input.sha);
-  if (committedAt === null) notes.push("commit metadata could not be read; results cannot be proven current");
-  const requiredSet = protection.contexts === null ? null : new Set(protection.contexts);
-  const staleBefore = committedAt === null ? null : committedAt - 5 * 60_000;
-  const observedChecks: CheckResult[] = [
-    ...statuses.map((status) => {
-      const updated = status.updated_at ? Date.parse(status.updated_at) : NaN;
-      return {
-        name: status.context,
-        bucket: bucketOfStatus(status.state),
-        required: requiredSet === null ? true : requiredSet.has(status.context),
-        ...(status.description ? { description: status.description } : {}),
-        ...(status.target_url ? { url: status.target_url } : {}),
-        ...(staleBefore !== null && Number.isFinite(updated) && updated < staleBefore ? { stale: true } : {}),
-      };
-    }),
-    ...runs.map((run) => {
-      const updated = run.completed_at ? Date.parse(run.completed_at) : NaN;
-      return {
-        name: run.name,
-        bucket: bucketOfRun(run),
-        required: requiredSet === null ? true : requiredSet.has(run.name),
-        ...(run.output?.title ? { description: run.output.title } : {}),
-        ...(run.details_url ? { url: run.details_url } : {}),
-        ...(staleBefore !== null && Number.isFinite(updated) && updated < staleBefore ? { stale: true } : {}),
-      };
-    }),
-  ];
-
-  // Stale results are not execution evidence.
-  const checks = observedChecks.map((check) => (check.stale ? { ...check, bucket: "unknown" as const } : check));
-  const circle = checks.filter((check) => /circleci/i.test(check.name) || /circleci/i.test(check.url ?? ""));
-  const expected = input.required.length > 0 ? input.required : circle.map((check) => check.name);
-  const observedNames = new Set(circle.map((check) => check.name));
-  const missing = expected.filter((name) => !observedNames.has(name));
-  const failed = circle
-    .filter((check) => check.bucket !== "pass")
-    .map((check) => check.name);
-  const passingExpected = expected.filter((name) => {
-    const found = circle.find((check) => check.name === name);
-    return found?.bucket === "pass" && !found.stale;
-  });
-  const authority: CiAuthority = {
-    expected,
-    observed: [...observedNames],
-    failed: [...new Set(failed)],
-    missing,
-    executed: expected.length > 0 && missing.length === 0 && failed.length === 0 && passingExpected.length === expected.length,
-    passing: expected.length > 0 && missing.length === 0 && failed.length === 0 && passingExpected.length === expected.length,
-  };
-
-  const requiredChecks = checks.filter((check) => check.required);
-  let state: Observation["state"];
-  if (checks.length === 0) state = "none";
-  else if (requiredChecks.some((check) => check.bucket === "pending")) state = "pending";
-  else if (requiredChecks.some((check) => check.bucket === "fail" || check.bucket === "cancel")) state = "failing";
-  else if (requiredChecks.some((check) => check.bucket === "skip" || check.bucket === "unknown" || check.stale)) state = "unknown";
-  else if (!authority.executed) state = "unknown";
-  else if (requiredChecks.every((check) => check.bucket === "pass")) state = "passing";
-  else state = "unknown";
-
-  const failing = requiredChecks.filter((check) => check.bucket !== "pass");
-  const failures: FailureEvidence[] = [];
-  const tests: TestRecord[] = [];
-  let testLogs = 0;
-  let completeLogs = 0;
-  for (const check of failing) {
-    const run = runs.find((candidate) => candidate.name === check.name);
-    const evidence = await gatherEvidence(check, run, input.signal);
-    const extracted = extractFailures(check.name, evidence.text, evidence.ids);
-    failures.push(...extracted.map((failure) => ({ ...failure, logRef: evidence.logRef || undefined })));
-    const parsed = extractTests(check.name, evidence.text);
-    tests.push(...parsed.tests);
-    if (evidence.text.length > 200) completeLogs += 1;
-    else if (evidence.text.length > 0) testLogs += 1;
-    if (parsed.complete) testLogs += 1;
-  }
-  const uniqueTests = [...new Map(tests.map((test) => [test.id, test])).values()];
-  const testsComplete =
-    uniqueTests.length > 0 &&
-    uniqueTests.some((test) => test.status === "fail") &&
-    failing.every((check) => !/lint|typecheck|tsc|eslint|build/i.test(`${check.name} ${check.description ?? ""}`)) &&
-    completeLogs === failing.length;
-  const infrastructure =
-    state === "failing" &&
-    failing.length > 0 &&
-    failing.every((check) => {
-      if (check.bucket === "cancel") return true;
-      const text = failures
-        .filter((failure) => failure.check === check.name)
-        .map((failure) => `${failure.message} ${failure.signature}`)
-        .join(" ");
-      return looksInfrastructure(text);
-    });
-  const evidence: CiFacts["evidence"] =
-    failing.length === 0
-      ? "complete"
-      : completeLogs === failing.length
-        ? "complete"
-        : testLogs > 0
-          ? "partial"
-          : "missing";
-
-  const uniqueFailures = [...new Map(failures.map((failure) => [failureId(failure), failure])).values()];
-  return {
-    ok: committedAt !== null,
-    checks,
-    failures: uniqueFailures,
-    tests: uniqueTests,
-    testsComplete,
-    authority,
-    requirements: { protection: protection.protection, reviewsRequired: protection.reviewsRequired },
-    infrastructure,
-    evidence,
-    notes,
-  };
-}
-
-async function observe(input: {
-  repository: string;
-  number: number;
-  sha: string;
-  base: string;
-  required: string[];
-  protectionPolicy: "enforced" | "none" | undefined;
-  reviewsPolicy: boolean | undefined;
-  deadlineMs: number;
-  timeoutMinutes: number;
-  signal: AbortSignal;
-}): Promise<{ observation: Observation; deadlineMs: number; nowMs: number }> {
-  const now = Date.now();
-  const deadline = input.deadlineMs > 0 ? input.deadlineMs : now + input.timeoutMinutes * 60_000;
-  const facts = await inspectCi(input);
-  return {
-    observation: {
-      head: input.sha,
-      base: input.base,
-      state: facts.ok ? deriveState(facts) : "unknown",
-      checks: facts.checks,
-      failures: facts.failures,
-      tests: facts.tests,
-      testsComplete: facts.testsComplete,
-      apiOk: facts.ok,
-      authority: facts.authority,
-      requirements: facts.requirements,
-      infrastructure: facts.infrastructure,
-      evidence: facts.evidence,
-      observedAt: new Date(now).toISOString(),
-    },
-    deadlineMs: deadline,
-    nowMs: now,
-  };
-}
-
-function deriveState(facts: CiFacts): Observation["state"] {
-  if (!facts.ok) return "unknown";
-  const requiredChecks = facts.checks.filter((check) => check.required);
-  if (facts.checks.length === 0) return "none";
-  if (requiredChecks.some((check) => check.bucket === "pending")) return "pending";
-  if (requiredChecks.some((check) => check.bucket === "fail" || check.bucket === "cancel")) return "failing";
-  if (requiredChecks.some((check) => check.bucket === "skip" || check.bucket === "unknown" || check.stale)) return "unknown";
-  if (!facts.authority.executed) return "unknown";
-  return requiredChecks.every((check) => check.bucket === "pass") ? "passing" : "unknown";
-}
-
 // ---------------------------------------------------------------------------
 // Worktree, skills, registration.
 // ---------------------------------------------------------------------------
@@ -1058,15 +691,6 @@ function resolveSkill(name: string, project: string): { requested: string; path:
   ];
   for (const candidate of candidates) if (existsSync(candidate)) return { requested: name, path: candidate };
   return { requested: name, path: null };
-}
-
-async function circleCiConfig(worktree: string): Promise<{ exists: boolean; jobs: string[]; excerpt: string }> {
-  if (!worktree) return { exists: false, jobs: [], excerpt: "" };
-  const file = join(worktree, ".circleci", "config.yml");
-  if (!existsSync(file)) return { exists: false, jobs: [], excerpt: "" };
-  const text = await readFile(file, "utf8");
-  const jobs = [...text.matchAll(/^\s{2}([A-Za-z0-9_-]+):\s*$/gm)].map((match) => match[1]);
-  return { exists: true, jobs: [...new Set(jobs)].slice(0, 30), excerpt: text.slice(0, 4_000) };
 }
 
 function noteSkillClaims(
@@ -1156,9 +780,9 @@ function correctionBrief(input: {
     input.objective ? `\nCaller objective: ${input.objective}` : "",
     input.criteria?.length ? `\nAcceptance criteria:\n${input.criteria.map((line) => `- ${line}`).join("\n")}` : "",
     "",
-    "## Current CircleCI evidence (authoritative)",
+    "## Current CI evidence (authoritative)",
     `State: ${input.observation.state}; evidence: ${input.observation.evidence}; head: ${input.observation.head}`,
-    `Expected CircleCI checks: ${input.observation.authority.expected.join(", ") || "(none reported)"}`,
+    `Expected CI checks: ${input.observation.authority.expected.join(", ") || "(none reported)"}`,
     failureDigest(input.observation) || "No failure detail was retrievable. Investigate the check before changing code.",
     "",
     "## Verified attempt history",
@@ -1175,7 +799,7 @@ function correctionBrief(input: {
       ? "The workflow detected stagnation. Reconsider from first principles, challenge previous hypotheses and do not repeat a disproven approach without new evidence."
       : "Form one evidence-backed hypothesis and implement the smallest targeted correction.",
     input.redOnly
-      ? "TDD RED PHASE: write ONLY a regression test that fails for the current defect. Do not fix it. Set redTest.required=true, redTest.only=true and redTest.expectedFailure to the assertion or test name CircleCI should report."
+      ? "TDD RED PHASE: write ONLY a regression test that fails for the current defect. Do not fix it. Set redTest.required=true, redTest.only=true and redTest.expectedFailure to the assertion or test name the CI check should report."
       : "",
     input.redEvidence ? `The red state was verified in CI:\n${input.redEvidence}\nNow implement the correction.` : "",
     input.diagnosis
@@ -1189,7 +813,7 @@ function correctionBrief(input: {
     "",
     "## Constraints",
     "- Read the target repository's AGENTS.md and documentation rules before changing code.",
-    "- Do not run the project's test suite locally; CircleCI is authoritative. Read-only checks are fine.",
+    "- Do not run the project's test suite locally; the configured CI checks are authoritative. Read-only checks are fine.",
     "- Add or update regression tests when behaviour changes.",
     "- Do not commit, push, rerun CI, create branches, open pull requests, or start other workflows.",
     "- Never weaken or skip tests, bypass checks or force-push.",
@@ -1275,7 +899,7 @@ function lockStep(payload: any, runId: string, leaseMinutes: number) {
         const state = Option.getOrUndefined(current);
         if (state) return state;
         return {
-          version: 2,
+          version: 3,
           repository: normalizeRepository(payload.repository),
           number: payload.pullRequest,
           lock: null,
@@ -1474,6 +1098,8 @@ async function eligibilityFacts(input: {
   documentationAccepted: boolean;
   closingRefsRequired: boolean;
   closingRefsPresent: boolean;
+  providers?: string[];
+  includeMergeRef: boolean;
   protectionPolicy: "enforced" | "none" | undefined;
   reviewsPolicy: boolean | undefined;
   signal: AbortSignal;
@@ -1493,9 +1119,12 @@ async function eligibilityFacts(input: {
   const pr = read.pr;
   const facts = await inspectCi({
     repository: input.repository,
+    number: input.number,
     sha: pr.headRefOid,
     base: pr.baseRefName,
     required: input.observation.authority.expected.length > 0 ? input.observation.authority.expected : [],
+    providers: input.providers,
+    includeMergeRef: input.includeMergeRef,
     protectionPolicy: input.protectionPolicy,
     reviewsPolicy: input.reviewsPolicy,
     signal: input.signal,
@@ -1506,7 +1135,7 @@ async function eligibilityFacts(input: {
     expectedHead: input.expectedHead,
     head: pr.headRefOid,
     validatedHead: input.observation.head,
-    ciState: deriveState(facts),
+    ciState: facts.state,
     ciApiOk: facts.ok,
     authority: facts.authority,
     protection: facts.requirements.protection,
@@ -1538,7 +1167,7 @@ async function eligibilityFacts(input: {
     body: pr.body ?? "",
     authority: facts.authority,
     requirements: facts.requirements,
-    ciState: deriveState(facts),
+    ciState: facts.state,
     ciApiOk: facts.ok,
     approvalCommit: approval.approver,
   };
@@ -1683,10 +1312,10 @@ async function cleanupWorktree(input: {
 // Workflow.
 // ---------------------------------------------------------------------------
 
-const workflowV2 = workflow(
+const workflowV3 = workflow(
   "pr-delivery",
   {
-    version: 2,
+    version: 3,
     payload: Payload,
     returns: ResultSchema,
     onEnd: (payload: any, end: { id: string }) =>
@@ -1861,9 +1490,9 @@ const workflowV2 = workflow(
       diagnosingBugs: resolveSkill("diagnosing-bugs", worktree.path || payload.project),
       tdd: resolveSkill("tdd", worktree.path || payload.project),
     })));
-    yield* step("circleci-config", {
-      returns: Schema.Struct({ exists: Schema.Boolean, jobs: Schema.Array(Schema.String), excerpt: Schema.String }),
-    }, io(() => circleCiConfig(worktree.path)));
+    yield* step("ci-config", {
+      returns: Schema.Struct({ providers: Schema.Array(Schema.String), files: Schema.Array(Schema.String) }),
+    }, io(() => readCiConfig(worktree.path)));
 
     let stagnation = history.state?.stagnation ?? 0;
     let episodeDiagnosed = history.state?.episodeDiagnosed ?? false;
@@ -1986,6 +1615,8 @@ const workflowV2 = workflow(
           sha: mergedSha,
           base: mergedBase,
           required: plan.require,
+          providers: plan.providers,
+          includeMergeRef: plan.includeMergeRef,
           protectionPolicy: plan.protectionPolicy,
           reviewsPolicy: plan.reviewsPolicy,
           deadlineMs: postDeadline,
@@ -2010,7 +1641,7 @@ const workflowV2 = workflow(
             "",
             `Pull request: #${payload.pullRequest}`,
             `Integrated commit: ${mergedSha}`,
-            `CircleCI on the integrated commit: ${validated ? "passed" : postObservation?.state ?? "unverified"}`,
+            `CI on the integrated commit: ${validated ? "passed" : postObservation?.state ?? "unverified"}`,
             allChangedFiles.length > 0 ? `Changed: ${[...new Set(allChangedFiles)].slice(0, 12).join(", ")}` : "",
           ].join("\n"),
         }),
@@ -2105,6 +1736,8 @@ const workflowV2 = workflow(
           sha: currentHead,
           base,
           required: plan.require,
+          providers: plan.providers,
+          includeMergeRef: plan.includeMergeRef,
           protectionPolicy: plan.protectionPolicy,
           reviewsPolicy: plan.reviewsPolicy,
           deadlineMs: ciDeadline,
@@ -2204,6 +1837,8 @@ const workflowV2 = workflow(
             documentationAccepted,
             closingRefsRequired: issues.some((issue: any) => issue.completes),
             closingRefsPresent: closing.present,
+            providers: plan.providers,
+            includeMergeRef: plan.includeMergeRef,
             protectionPolicy: plan.protectionPolicy,
             reviewsPolicy: plan.reviewsPolicy,
             signal,
@@ -2228,6 +1863,8 @@ const workflowV2 = workflow(
             documentationAccepted,
             closingRefsRequired: issues.some((issue: any) => issue.completes),
             closingRefsPresent: closing.present,
+            providers: plan.providers,
+            includeMergeRef: plan.includeMergeRef,
             protectionPolicy: plan.protectionPolicy,
             reviewsPolicy: plan.reviewsPolicy,
             signal,
@@ -2286,17 +1923,12 @@ const workflowV2 = workflow(
         }
         const retry = yield* step(`ci-retry-${round}-${poll}`, {
           returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }),
-        }, io(async () => {
-          const failing = observation.checks.find((check) => check.bucket === "fail" || check.bucket === "cancel");
-          const ids = parseCircleCiIds(failing?.url, failing?.description);
-          if (!ids.workflowId) return { ok: false, detail: "no CircleCI workflow id" };
-          const token = circleCiToken();
-          if (!token) return { ok: false, detail: "no CircleCI token" };
-          const rerun = await execAsync("circleci", ["workflow", "rerun", ids.workflowId, "--from-failed"], {
-            env: { CIRCLE_TOKEN: token },
-            timeout: 120_000,
-          });
-          return { ok: rerun.ok, detail: rerun.ok ? "rerun requested" : rerun.stderr };
+        }, io((signal) => {
+          const failing = observation.checks.find(
+            (check) => check.bucket === "fail" || check.bucket === "cancel",
+          );
+          if (!failing) return Promise.resolve({ ok: false, detail: "no failing check to retry" });
+          return retryCheck(failing as any, payload.repository, signal);
         }));
         infraRetries += 1;
         if (!retry.ok) return blocked([`infrastructure-retry-failed: ${retry.detail}`]);
@@ -2560,4 +2192,4 @@ const workflowV2 = workflow(
   }),
 );
 
-export default workflowV2;
+export default workflowV3;

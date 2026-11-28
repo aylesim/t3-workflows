@@ -1,4 +1,4 @@
-// Provider adapters for pr-delivery v3. Check observations are normalized from
+// Provider adapters for pr-delivery. Check observations are normalized from
 // GitHub check runs and commit statuses; CircleCI and GitHub Actions only supply
 // log retrieval and retry capabilities.
 
@@ -21,7 +21,7 @@ import {
   type FailureEvidence,
   type Observation,
   type TestRecord,
-} from "./v3-logic.ts";
+} from "./logic.ts";
 
 export type CiProvider = "github-actions" | "circleci" | "github-status" | "other";
 

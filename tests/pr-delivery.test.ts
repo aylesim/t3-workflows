@@ -100,7 +100,7 @@ test("a failed CircleCI check cannot be ignored as non-required", () => {
     authority: authority(["ci/circleci: check"], ["ci/circleci: check"]),
   });
   assert.ok(blockers.includes("ci-failing"));
-  assert.ok(blockers.includes("circleci-failed:ci/circleci: check"));
+  assert.ok(blockers.includes("ci-failed:ci/circleci: check"));
 });
 
 test("an unrelated passing check cannot satisfy CircleCI authority", () => {
@@ -110,8 +110,8 @@ test("an unrelated passing check cannot satisfy CircleCI authority", () => {
     ciState: "passing",
   };
   const blockers = mergeBlockers(facts);
-  assert.ok(blockers.includes("circleci-not-executed"));
-  assert.ok(blockers.includes("circleci-expected-missing:ci/circleci: check"));
+  assert.ok(blockers.includes("ci-not-executed"));
+  assert.ok(blockers.includes("ci-expected-missing:ci/circleci: check"));
 });
 
 test("neutral, skipped or cancelled checks are not executed success", () => {
