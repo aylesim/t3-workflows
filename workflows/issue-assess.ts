@@ -584,6 +584,8 @@ export default workflow(
       outcome === "already-in-progress" ? "Let the existing PR or run finish." :
       outcome === "blocked-dependency" ? "Wait for the explicit dependency to close." :
       outcome === "not-implementation-issue" ? "Exclude from ordinary implementation." :
+      outcome === "requires-human" ? "Assign to a human; do not route to an inexpensive coding agent." :
+      outcome === "assessment-inconclusive" ? "Resolve the assessment limitation and run the assessment again before deciding." :
       "Resolve the blocker before implementation."
     );
 
