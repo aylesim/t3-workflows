@@ -2,20 +2,20 @@
 
 # T3 workflows
 
-**Executable, repository-agnostic software-engineering procedures for [T3 Code](https://t3.codes).**
+A personal collection of executable software engineering workflows for T3 Code.
 
-A workflow here is a TypeScript program the T3 Code server runs durably. T3 owns scheduling,
-retries, persistence and agent sessions; this repository owns the procedures. There is no custom
-workflow engine, no orchestration framework and no prompt-only automation.
+Instead of asking AI agents to remember complex procedural instructions, these workflows encode the procedure in TypeScript and delegate only the tasks that require intelligence to language models.
 
-> **Personal collection.** These are my personal T3 workflows, used in my own development
-> workflow. They are not a supported product or a general-purpose platform. They are inspired by
-> Matt Pocock's engineering approach and use his
-> [engineering skills](https://github.com/mattpocock/skills), especially `diagnosing-bugs` and
-> `tdd`. The overall approach is inspired by
-> [this r/DeepSeek post](https://www.reddit.com/r/DeepSeek/comments/1xg0ymi/you_guys_asked_about_my_dsv41_flash_1017_orca/):
-> *"You guys asked about my DSV4.1 Flash 1017 + Orca setup. Here's exactly how I'm getting so much
-> done for so cheap."*
+Designed around four principles:
+
+- **Deterministic orchestration:** code controls the procedure, not the model.
+- **Cost-efficient execution:** inexpensive models handle routine work; frontier models intervene when necessary.
+- **Persistent memory, fresh sessions:** agents retain relevant knowledge without accumulating conversation history.
+- **Evidence-driven decisions:** progress is measured through independently verified results.
+
+Built on T3's native durable workflow engine and inspired by Matt Pocock's engineering methodology.
+
+No custom orchestration engine. No external memory service. No prompt-only automation.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -87,22 +87,24 @@ model ids are configuration data, not branching logic.
 
 The diagrams describe the implemented control flow. Every step is journaled by T3; completed steps
 return their stored value when a run replays after a restart or a durable wait.
+Purple marks model work, amber marks waits and retries, green marks verified success, and red marks
+blockers or regressions. Graphite cards represent deterministic workflow steps.
 
 ### codebase-analysis graph
 
 ```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, sans-serif","fontSize":"15px","primaryColor":"#eef2ff","primaryTextColor":"#1e293b","primaryBorderColor":"#818cf8","lineColor":"#64748b","secondaryColor":"#ecfdf5","tertiaryColor":"#fff7ed"}}}%%
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
 flowchart TD
   A([Project + question]) --> B[Explore repository<br/><b>DeepSeek</b>]
-  B --> C[(Evidence bundle)]
+  B --> C[Evidence bundle]
   C --> D[Verify findings<br/><b>GPT</b>]
-  D --> E[(Assessment)]
+  D --> E[Assessment]
   E --> F[Assemble report]
   F --> G([Typed answer])
-  classDef input fill:#f1f5f9,stroke:#64748b,color:#0f172a,stroke-width:1.5px
-  classDef agent fill:#ede9fe,stroke:#8b5cf6,color:#3b0764,stroke-width:1.5px
-  classDef data fill:#ecfdf5,stroke:#10b981,color:#064e3b,stroke-width:1.5px
-  classDef output fill:#dbeafe,stroke:#3b82f6,color:#1e3a8a,stroke-width:2px
+  classDef input fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
+  classDef agent fill:#1d1925,stroke:#8b5cf6,color:#e9d5ff,stroke-width:1.5px
+  classDef data fill:#171717,stroke:#383838,color:#d4d4d4,stroke-width:1.5px
+  classDef output fill:#171c24,stroke:#60a5fa,color:#bfdbfe,stroke-width:1.5px
   class A input
   class B,D agent
   class C,E data
@@ -116,7 +118,7 @@ writes to the target repository.
 ### pr-delivery at a glance
 
 ```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, sans-serif","fontSize":"15px","primaryColor":"#eef2ff","primaryTextColor":"#1e293b","primaryBorderColor":"#818cf8","lineColor":"#64748b","secondaryColor":"#ecfdf5","tertiaryColor":"#fff7ed"}}}%%
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
 flowchart TD
   S([Start]) --> I[1 · Initialize]
   I --> C[2 · Check CircleCI]
@@ -127,11 +129,11 @@ flowchart TD
   C -->|all checks pass| G[4 · Check merge readiness]
   G --> F[5 · Finalize delivery]
   F --> R([Result])
-  classDef start fill:#f1f5f9,stroke:#64748b,color:#0f172a,stroke-width:1.5px
-  classDef verify fill:#dbeafe,stroke:#3b82f6,color:#1e3a8a,stroke-width:1.5px
-  classDef work fill:#ede9fe,stroke:#8b5cf6,color:#3b0764,stroke-width:1.5px
-  classDef wait fill:#fef3c7,stroke:#f59e0b,color:#78350f,stroke-width:1.5px
-  classDef finish fill:#dcfce7,stroke:#22c55e,color:#14532d,stroke-width:1.5px
+  classDef start fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
+  classDef verify fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
+  classDef work fill:#1d1925,stroke:#8b5cf6,color:#e9d5ff,stroke-width:1.5px
+  classDef wait fill:#211a10,stroke:#f59e0b,color:#fbbf24,stroke-width:1.5px
+  classDef finish fill:#102018,stroke:#22c55e,color:#86efac,stroke-width:1.5px
   class S start
   class I,C,G verify
   class X work
@@ -150,7 +152,7 @@ flowchart TD
 ### pr-delivery correction loop
 
 ```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, sans-serif","fontSize":"15px","primaryColor":"#eef2ff","primaryTextColor":"#1e293b","primaryBorderColor":"#818cf8","lineColor":"#64748b","secondaryColor":"#ecfdf5","tertiaryColor":"#fff7ed"}}}%%
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
 flowchart TD
   S([New round]) --> I[Check exact PR head in CircleCI]
   I -->|still running| W[Wait for result] --> L((Check again))
@@ -167,12 +169,12 @@ flowchart TD
   A -->|no meaningful change| N[Record unsuccessful attempt] --> L
   A -->|relevant change| P[Commit and push] --> L
   L --> I
-  classDef start fill:#f1f5f9,stroke:#64748b,color:#0f172a,stroke-width:1.5px
-  classDef inspect fill:#dbeafe,stroke:#3b82f6,color:#1e3a8a,stroke-width:1.5px
-  classDef wait fill:#fef3c7,stroke:#f59e0b,color:#78350f,stroke-width:1.5px
-  classDef agent fill:#ede9fe,stroke:#8b5cf6,color:#3b0764,stroke-width:1.5px
-  classDef change fill:#dcfce7,stroke:#22c55e,color:#14532d,stroke-width:1.5px
-  classDef stop fill:#fee2e2,stroke:#ef4444,color:#7f1d1d,stroke-width:1.5px
+  classDef start fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
+  classDef inspect fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
+  classDef wait fill:#211a10,stroke:#f59e0b,color:#fbbf24,stroke-width:1.5px
+  classDef agent fill:#1d1925,stroke:#8b5cf6,color:#e9d5ff,stroke-width:1.5px
+  classDef change fill:#152019,stroke:#22c55e,color:#bbf7d0,stroke-width:1.5px
+  classDef stop fill:#241414,stroke:#ef4444,color:#fca5a5,stroke-width:1.5px
   class S,L start
   class I,C,M inspect
   class W,R wait
@@ -187,7 +189,7 @@ flowchart TD
 ### pr-delivery merge and finalization
 
 ```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, sans-serif","fontSize":"15px","primaryColor":"#eef2ff","primaryTextColor":"#1e293b","primaryBorderColor":"#818cf8","lineColor":"#64748b","secondaryColor":"#ecfdf5","tertiaryColor":"#fff7ed"}}}%%
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
 flowchart TD
   G[Check CI, reviews,<br/>draft state + conflicts] --> B{Any blockers?}
   B -->|yes| X([Blocked])
@@ -200,11 +202,11 @@ flowchart TD
   C --> P[Verify CircleCI on merge commit]
   P --> I[Reconcile issues + safe cleanup]
   I --> D([Report delivery status])
-  classDef gate fill:#dbeafe,stroke:#3b82f6,color:#1e3a8a,stroke-width:1.5px
-  classDef decision fill:#fef3c7,stroke:#f59e0b,color:#78350f,stroke-width:1.5px
-  classDef action fill:#ede9fe,stroke:#8b5cf6,color:#3b0764,stroke-width:1.5px
-  classDef success fill:#dcfce7,stroke:#22c55e,color:#14532d,stroke-width:1.5px
-  classDef blocked fill:#fee2e2,stroke:#ef4444,color:#7f1d1d,stroke-width:1.5px
+  classDef gate fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
+  classDef decision fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
+  classDef action fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
+  classDef success fill:#102018,stroke:#22c55e,color:#86efac,stroke-width:1.5px
+  classDef blocked fill:#241414,stroke:#ef4444,color:#fca5a5,stroke-width:1.5px
   class G,V gate
   class B,A decision
   class M,C,P,I action
@@ -217,7 +219,7 @@ A successful exit code is not enough: the resulting PR state is re-read after th
 ### Progress and stagnation
 
 ```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, sans-serif","fontSize":"15px","primaryColor":"#eef2ff","primaryTextColor":"#1e293b","primaryBorderColor":"#818cf8","lineColor":"#64748b","secondaryColor":"#ecfdf5","tertiaryColor":"#fff7ed"}}}%%
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
 flowchart TD
   A[Baseline CI evidence] -->|all required checks pass| R([Resolved])
   A -->|code failure| F[Compare check identities<br/>and normalized errors]
@@ -231,10 +233,10 @@ flowchart TD
   G --> G1[Reset count<br/>GPT only if policy allows]
   I --> I1[Do not change count<br/>use execution budget]
   X --> X1[Retry CI<br/>no correction attempt]
-  classDef resolved fill:#dcfce7,stroke:#22c55e,color:#14532d,stroke-width:1.5px
-  classDef progress fill:#dbeafe,stroke:#3b82f6,color:#1e3a8a,stroke-width:1.5px
-  classDef caution fill:#fef3c7,stroke:#f59e0b,color:#78350f,stroke-width:1.5px
-  classDef error fill:#fee2e2,stroke:#ef4444,color:#7f1d1d,stroke-width:1.5px
+  classDef resolved fill:#102018,stroke:#22c55e,color:#86efac,stroke-width:1.5px
+  classDef progress fill:#171c24,stroke:#60a5fa,color:#bfdbfe,stroke-width:1.5px
+  classDef caution fill:#211a10,stroke:#f59e0b,color:#fbbf24,stroke-width:1.5px
+  classDef error fill:#241414,stroke:#ef4444,color:#fca5a5,stroke-width:1.5px
   class A,F progress
   class R,P,P1 resolved
   class N,N1,I,I1 caution
