@@ -22,10 +22,6 @@ Built on T3's native durable workflow engine and inspired by Matt Pocock's engin
 
 No custom orchestration engine. No external memory service. No prompt-only automation.
 
-<p align="center">
-  <img src="docs/workflow-overview.svg" alt="Typed input flows through durable T3 steps and a fresh agent session to an evidence-backed result." width="100%">
-</p>
-
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 <details>
