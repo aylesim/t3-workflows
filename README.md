@@ -91,12 +91,12 @@ return their stored value when a run replays after a restart or a durable wait.
 ### codebase-analysis graph
 
 ```mermaid
-flowchart LR
-  A[Start: project + question] --> B[Explore<br/>DeepSeek via OpenCode<br/>read-only]
-  B --> C[Structured findings<br/>summary, files, evidence, uncertainty]
-  C --> D[Analyze<br/>GPT via Codex<br/>read-only verification]
-  D --> E[Assessment<br/>claims, risks, recommendations]
-  E --> F[Report step<br/>deterministic assembly]
+flowchart TD
+  A[Project + question] --> B[Explore<br/>DeepSeek]
+  B --> C[Findings]
+  C --> D[Analyze<br/>GPT]
+  D --> E[Assessment]
+  E --> F[Report]
   F --> G[Typed result]
 ```
 
@@ -105,66 +105,69 @@ writes to the target repository.
 
 ### pr-delivery graph
 
+The delivery loop:
+
 ```mermaid
 flowchart TD
-  A[Start: project, repository, PR number] --> B[Acquire version-independent PR lease]
-  B -->|held or expired| BLOCK1[Blocked:<br/>lock-held / manual release]
-  B --> C[Read PR, base, head, issues, merge state]
-  C -->|closed, fork or unreadable| BLOCK2[Blocked]
-  C --> D[Prepare isolated worktree<br/>repo identity, clean, exact head]
-  D --> E[Resolve skills + load attempt memory]
-  E --> F[Inspect CircleCI at the exact head]
-  F -->|pending / none / unknown| W[Wait with durable sleep]
+  A[Start] --> B[Lock PR]
+  B --> C[Read PR]
+  C --> D[Prepare worktree]
+  D --> E[Load memory]
+  E --> F[Inspect CircleCI]
+  F -->|pending| W[Wait]
   W --> F
-  F -->|infrastructure failure| IR[Retry CircleCI workflow]
-  IR -->|retry failed| BLOCK3[Blocked:<br/>infrastructure]
-  IR -->|rerun requested| F
-  F -->|failing| G[Classify against last verified attempt]
-  G --> H{Stagnation or configured regression?}
-  H -->|yes, once per episode| GPT[Optional GPT diagnosis<br/>fresh, read-only]
-  H -->|no| DS[Fresh DeepSeek correction]
-  GPT --> DS
-  DS --> I[Attempt diff<br/>tracked, untracked, deleted]
-  I -->|no actual change| N[Record no-change attempt]
-  N --> BUDGET{Correction budget?}
-  BUDGET -->|remaining| F
-  BUDGET -->|exhausted| BLOCK4[Budget exhausted]
-  I -->|change| J[Record pending attempt]
-  J --> K[Commit + push deterministically]
-  K --> F
-  G -->|resolved| L[Persist resolved observation]
-  F -->|passing| L
-  L --> M[Revalidate the complete merge gate]
-  M -->|blockers| BLOCK5[Blocked with exact blockers]
-  M -->|merge disabled| READY[Return ready]
-  M -->|authorized and clean| O[gh pr merge<br/>--match-head-commit]
-  O --> P[Confirm MERGED + merge commit + merge time]
-  P --> Q[Wait for CircleCI on the merge commit]
-  Q --> R[Reconcile issues<br/>idempotent comments]
-  R --> S[Safe cleanup<br/>owned, clean, integrated]
-  S --> T[Result:<br/>merged-validated / merged-ci-failed / merged-unverified]
+  F -->|infra| R[Retry CI]
+  R --> F
+  F -->|failing| G[Classify]
+  G --> H{Stagnant?}
+  H -->|yes| I[Optional GPT diagnosis]
+  H -->|no| J[DeepSeek correction]
+  I --> J
+  J --> K[Attempt diff]
+  K -->|no change| L[Record no-change]
+  L --> BUDGET{Budget left?}
+  BUDGET -->|yes| F
+  BUDGET -->|no| X[Budget exhausted]
+  K -->|change| M[Commit + push]
+  M --> F
+  G -->|resolved| N[Merge gate]
+  F -->|passing| N
 ```
 
-`pr-delivery` never merges unless `merge.authorized` is `true`. The exact-head guard is passed to
-`gh pr merge`; a successful exit code alone is not enough, the resulting PR state is re-read.
+The merge and finalization path:
+
+```mermaid
+flowchart TD
+  A[Merge gate] -->|blockers| B[Blocked]
+  A -->|merge disabled| C[Ready]
+  A -->|authorized| D[Revalidate]
+  D -->|changed| B
+  D --> E[Merge exact head]
+  E --> F[Confirm merge]
+  F --> G[Post-merge CircleCI]
+  G --> H[Issues + cleanup]
+  H --> I[Result]
+```
+
+A successful exit code is not enough: the resulting PR state is re-read after the merge.
 
 ### Progress and stagnation
 
 ```mermaid
 stateDiagram-v2
   [*] --> Baseline
-  Baseline --> Resolved: authoritative CircleCI passed
+  Baseline --> Resolved: CI passed
   Baseline --> Failing: code failure
-  Failing --> Progress: prior failures disappear
-  Failing --> NoProgress: same failure identities persist
-  Failing --> Regression: a previously passing check or test now fails
-  Failing --> Inconclusive: pending, missing, skipped, stale or disjoint evidence
-  Failing --> Infrastructure: execution failure, not code
+  Failing --> Progress: failures gone
+  Failing --> NoProgress: same failures
+  Failing --> Regression: prior pass fails
+  Failing --> Inconclusive: evidence incomplete
+  Failing --> Infrastructure: execution failure
   Progress --> [*]: stagnation reset
-  NoProgress --> [*]: stagnation +1 for a meaningful correction
-  Regression --> [*]: stagnation reset; optional immediate diagnosis
-  Inconclusive --> [*]: no stagnation; bounded by the inconclusive budget
-  Infrastructure --> [*]: CI retry; not a correction attempt
+  NoProgress --> [*]: stagnation +1
+  Regression --> [*]: reset; optional diagnosis
+  Inconclusive --> [*]: no stagnation; bounded
+  Infrastructure --> [*]: retry; not a correction
 ```
 
 When reliable test logs exist, identity is `file::test name`; otherwise comparison falls back to
