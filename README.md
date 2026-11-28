@@ -2,6 +2,11 @@
 
 # T3 workflows
 
+[![T3 Code workflows](https://img.shields.io/badge/T3_Code-durable_workflows-8b5cf6?style=flat-square)](https://t3.codes)
+[![TypeScript](https://img.shields.io/badge/TypeScript-workflows-3178c6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Workflow count](https://img.shields.io/badge/workflows-2-22c55e?style=flat-square)](#what-is-in-the-box)
+[![GitHub stars](https://img.shields.io/github/stars/aylesim/t3-workflows?style=flat-square&logo=github)](https://github.com/aylesim/t3-workflows/stargazers)
+
 A personal collection of executable software engineering workflows for T3 Code.
 
 Instead of asking AI agents to remember complex procedural instructions, these workflows encode the procedure in TypeScript and delegate only the tasks that require intelligence to language models.
@@ -16,6 +21,10 @@ Designed around four principles:
 Built on T3's native durable workflow engine and inspired by Matt Pocock's engineering methodology.
 
 No custom orchestration engine. No external memory service. No prompt-only automation.
+
+<p align="center">
+  <img src="docs/workflow-overview.svg" alt="Typed input flows through durable T3 steps and a fresh agent session to an evidence-backed result." width="100%">
+</p>
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
