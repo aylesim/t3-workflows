@@ -192,6 +192,13 @@ installed `app.asar`, in addition to the official authoring skill:
   repository itself.
 - T3 must be restarted once after creating or changing the directory symlink so its watcher binds to
   the new target. Later edits need no restart.
+- **Reload caveat observed on 2026-11-28 (build `0.1.14-nightly.20261128.5385`).** Creating a new
+  workflow file under the watched folder registered it, but overwriting an already-loaded file in
+  place did not replace the running body: the catalog kept executing the previous definition and
+  `version` (observed by editing a file from version 3 to 4 and still seeing `issue-assess@3` runs).
+  Local helper imports behaved the same way. To validate a change without restarting the server,
+  write the new body under a new file path (and bump `version`); a restart normalizes the catalog.
+  Do not assume an in-place edit was loaded just because the file on disk is correct.
 - `T3CODE_WORKFLOWS` is not used for the desktop app. A Finder-launched app does not inherit shell
   environment, and the variable replaces the default folder rather than extending it.
 - Model defaults are plain data at the top of each workflow and can be overridden per run through

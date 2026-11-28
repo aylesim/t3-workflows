@@ -87,7 +87,7 @@ The result is automation that can be inspected, tested and replayed like softwar
 | Workflow | Purpose | Models | Writes |
 | --- | --- | --- | --- |
 | [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation that passes structured evidence from one model to another. | DeepSeek → GPT | No |
-| [`issue-assess`](workflows/issue-assess-v2.ts) | Read-only assessment of issue readiness, relevance, dependencies and granularity. | DeepSeek, optional GPT | No |
+| [`issue-assess`](workflows/issue-assess-v7.ts) | Read-only assessment of issue readiness, relevance, dependencies, granularity and criterion-level completion. | DeepSeek, optional GPT | No |
 | [`pr-prepare`](workflows/pr-delivery.ts) | Bring a PR to a verified, merge-ready state. Never merges. | DeepSeek, optional GPT | Worktree only |
 | [`pr-merge`](workflows/pr-delivery.ts) | Deterministically merge a ready PR and verify the integrated commit. No model. | None | GitHub |
 | [`pr-delivery`](workflows/pr-delivery.ts) | Thin composition: `pr-prepare` then `pr-merge`. | DeepSeek, optional GPT | Via children |
@@ -315,10 +315,10 @@ correction receives a compact representation of the attempt history instead of a
 ```text
 workflows/                    T3 workflow definitions (loaded by T3)
   codebase-analysis.ts        read-only DeepSeek -> GPT investigation
-  issue-assess-v2.ts          read-only issue readiness assessment (version 2)
+  issue-assess-v7.ts          read-only issue readiness assessment (version 7)
   issue-assess/
-    assess-core.ts            pure routing, requirements and staleness logic
-    context.ts                read-only GitHub/docs context gathering
+    assess-v7.ts              pure routing, extraction, dimensions and outcome logic
+    context-v7.ts             read-only GitHub/docs context gathering
   pr-delivery.ts              three definitions: pr-prepare, pr-merge, pr-delivery
   pr-delivery/
     engine-logic.ts           pure progress, merge-gate and cleanup decisions
@@ -435,9 +435,17 @@ t3 workflow start codebase-analysis \
 
 Read-only assessment of whether an issue is sufficiently defined, still relevant, appropriately
 sized and ready for an inexpensive coding model. It retrieves the issue, labels, comments, linked
-issues, PRs, base commit and a bounded set of repository documentation; then routes deterministic
-labels and runs a fresh DeepSeek assessment only for `ready`/`ready-for-agent` issues. An optional
-stronger model reviews low-confidence or contradictory assessments.
+issues, PRs, base commit and a bounded set of repository documentation; extracts acceptance
+requirements with configurable multilingual headings; then routes deterministic labels and runs a
+fresh DeepSeek assessment only for `ready`/`ready-for-agent` issues. An optional stronger model
+reviews low-confidence or contradictory assessments.
+
+The result keeps six independent dimensions — relevance, requirements, granularity, dependencies,
+decomposition and execution eligibility — alongside a compatible top-level outcome. Completion is
+judged criterion by criterion; a merged PR, green CI or implementer-written documentation is not
+proof that an original requirement was met or that a narrower claim was authorized. Decomposition
+slices must record covered requirements, slice dependencies, external blockers, human authorization
+and independent implementability.
 
 ```sh
 t3 workflow start issue-assess \
@@ -447,16 +455,21 @@ t3 workflow start issue-assess \
     "issue":42,
     "models":{
       "assessment":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"},
-      "stronger":{"instanceId":"codex","model":"gpt-6.2-sol","options":[{"id":"reasoningEffort","value":"high"}]}
-    }
+      "stronger":{"instanceId":"opencode","model":"openai/gpt-6.2-sol","options":[{"id":"reasoningEffort","value":"high"}]}
+    },
+    "requirements":{"acceptanceHeadings":["criteri di accettazione"]},
+    "exploration":{"timeoutMinutes":20,"advisoryToolCalls":60}
   }' \
   --key "issue-assess/owner-repo-42-20261128"
 ```
 
 `stronger` is optional and is used only when the first assessment reports low confidence,
-contradictory evidence or substantial architectural uncertainty. The result includes the assessed
-base SHA and issue revision so downstream workflows can reject stale assessments. Details and
-outcome semantics are in [`docs/issue-assess.md`](docs/issue-assess.md).
+contradictory evidence or substantial architectural uncertainty. `requirements.acceptanceHeadings`
+adds to the built-in list, and `exploration` sets the agent timeout and advisory tool-call budget;
+elapsed time and reported tool calls are returned, and an exhausted budget caps confidence at
+medium. The result includes the assessed base SHA and issue revision so downstream workflows can
+reject stale assessments. Details, dimensions and outcome precedence are in
+[`docs/issue-assess.md`](docs/issue-assess.md).
 
 ### pr-prepare
 
@@ -617,15 +630,22 @@ Post-merge CI failure or an unverifiable integrated commit is reported explicitl
 
 Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
 
-- **Discovery and hot reload:** a new file under `workflows/` became a startable workflow; deleting
-  it removed it; title edits were visible without re-linking.
+- **Discovery and hot reload:** a new file under `workflows/` became a startable workflow. A loaded
+  definition was not replaced by overwriting its file in place, and removing the file did not remove
+  the running definition until a restart; new paths with a bumped version were the reliable way to
+  validate changes without restarting. The catalog reload caveat is recorded in
+  [`docs/t3-workflow-api.md`](docs/t3-workflow-api.md).
 - **`codebase-analysis`:** a full DeepSeek → GPT → report run completed with a schema-valid result.
-- **`issue-assess`:** 14 deterministic tests pass. Live read-only runs routed #166 (Wayfinder) to
-  `not-implementation-issue`, #355 to `requires-human`, #141 to `needs-info` and #151 to
-  `needs-triage`. A DeepSeek assessment of #343 completed `already-implemented` at high confidence
-  in 103s; an independent GPT-6.2 Sol High assessment via OpenCode completed the same outcome in 74s.
-  Both consulted additional repository documents and tests beyond the initial context bundle. Codex
-  itself was unavailable, so GPT ran through the OpenCode provider.
+- **`issue-assess`:** 25 deterministic tests pass (14 for version 1, 11 for version 7). Live
+  read-only runs routed #166 (Wayfinder) to `not-implementation-issue`, #355 to `requires-human`,
+  #141 to `needs-info` and #151 to `needs-triage`. Version 7 was validated on #343 and #143:
+  #343 returned `assessment-inconclusive` at high confidence in 182s (17 reported tool calls) because
+  the merged proof narrowed the promised fresh-browser claim without recorded authorization, even
+  though all three criteria were marked verified; #143 returned `needs-decomposition` at medium
+  confidence in 233s (24 tool calls) with `oversized` granularity, partial completion, contradictory
+  requirements and four slices carrying dependencies, external blockers and authorization. An
+  earlier DeepSeek assessment of #343 produced `already-implemented`; that result motivated the
+  criterion-level completion and authorization policy in version 7.
 - **`pr-prepare` / `pr-merge` decision logic:** 32 local tests pass, including provider-neutral CI
   authority, merge-gate failures, attempt diffs, partial test resolution, lock ownership, cleanup and
   commit/push recovery.
