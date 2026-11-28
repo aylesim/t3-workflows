@@ -13,6 +13,7 @@ import {
   deliveryOutcome,
   extractTests,
   lockDecision,
+  prLockKey,
   mergeBlockers,
   reconcileUpdate,
   shouldRequestDiagnosis,
@@ -22,8 +23,8 @@ import {
   type MergeFacts,
   type Observation,
   type TestRecord,
-} from "../workflows/pr-delivery/v2-logic.ts";
-import { attemptDiff, commitAndPush, inspectWorktree, prDiff } from "../workflows/pr-delivery/v2-git.ts";
+} from "../workflows/pr-delivery/logic.ts";
+import { attemptDiff, commitAndPush, inspectWorktree, prDiff } from "../workflows/pr-delivery/git.ts";
 
 function check(name: string, bucket: CheckResult["bucket"], required = true): CheckResult {
   return { name, bucket, required };
@@ -305,7 +306,7 @@ test("cleanup refuses unowned, dirty, advanced or mismatched worktrees", () => {
 });
 
 async function tempRepo(): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), "pr-delivery-v2-"));
+  const root = await mkdtemp(join(tmpdir(), "pr-delivery-"));
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: root });
   execFileSync("git", ["config", "user.name", "Test"], { cwd: root });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: root });
@@ -438,4 +439,10 @@ test("a merged PR with failed or unverified post-merge CI is not fully validated
   assert.equal(deliveryOutcome("pending", false), "merged-unverified");
   assert.equal(deliveryOutcome("none", false), "merged-unverified");
   assert.equal(deliveryOutcome("passing", true), "merged-validated");
+});
+
+test("the PR lock key is normalized and independent of the workflow version", () => {
+  assert.equal(prLockKey("Owner/Repo.git", 7), prLockKey("owner/repo", 7));
+  assert.equal(prLockKey("owner/repo", 7), "pr-delivery/locks/owner/repo#7");
+  assert.ok(!prLockKey("owner/repo", 7).includes("v2"));
 });

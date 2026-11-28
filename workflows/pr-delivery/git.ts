@@ -1,4 +1,4 @@
-// Asynchronous Git and process helpers for pr-delivery v2. Everything here is
+// Asynchronous Git and process helpers for pr-delivery. Everything here is
 // awaited inside a journaled step so the T3 server loop stays responsive and a
 // cancelled step can abort its child process.
 

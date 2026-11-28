@@ -1,47 +1,59 @@
-// pr-delivery — take an existing pull request to a verified, mergeable state.
+// pr-delivery — CircleCI-driven delivery procedure, version 2.
+// Version 1 was retired after its last run ended; this implementation keeps the
+// merge gate fail-closed, compares attempt diffs, and owns a version-independent
+// PR lock.
 //
-// The workflow owns the procedure: resolve the PR, inspect CircleCI for the exact
-// head, remember every attempt in T3.store, decide progress in TypeScript, run
-// fresh agent sessions for corrections, escalate once per stagnation episode when
-// a diagnosis model is configured, gate the merge, and finalize after it.
-//
-// Start a run:
-//   t3 workflow start pr-delivery \
-//     --input '{"project":"/abs/registered/worktree","repository":"owner/repo","pullRequest":123,
-//               "models":{"correction":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"}}}' \
-//     --key "pr-delivery/owner-repo-123-20261128"
-//
-// Automatic merging is off unless payload.merge.authorized is true.
-// The model policy is data; this file contains no repository, branch or model id.
+// Start:
+//   t3 workflow start pr-delivery --input '<json>' --key "<unique>"
+// The highest version is used by the CLI.
 
-import { execFile, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import {
   applyStagnation,
-  attemptBriefLine,
   classifyProgress,
-  documentationSatisfied,
+  cleanupBlockers,
+  deliveryOutcome,
   extractFailures,
+  extractTests,
   failureId,
+  lockDecision,
   looksInfrastructure,
+  prLockKey,
   mergeBlockers,
+  normalizeRepository,
   parseCircleCiIds,
+  reconcileUpdate,
   redactSecrets,
   shouldRequestDiagnosis,
-  uniqueFailures,
   type CheckResult,
+  type CiAuthority,
+  type CiRequirements,
   type Classification,
   type FailureEvidence,
   type Observation,
+  type TestRecord,
 } from "./pr-delivery/logic.ts";
+import {
+  attemptDiff,
+  commitAndPush,
+  createWorktree,
+  execAsync,
+  gh,
+  git,
+  inspectWorktree,
+  mainWorktree,
+  prDiff,
+  sha256,
+} from "./pr-delivery/git.ts";
 
 const { workflow, step, agent, sleep, title, tags, subject, store } = T3;
 
 // ---------------------------------------------------------------------------
-// Schemas.
+// Payload and result schemas.
 // ---------------------------------------------------------------------------
 
 const Model = Schema.Struct({
@@ -61,14 +73,20 @@ const Payload = Schema.Struct({
   project: Schema.String,
   repository: Schema.String,
   pullRequest: Schema.Number,
-  models: Schema.Struct({
-    correction: Model,
-    diagnosis: Schema.optional(Model),
-  }),
+  models: Schema.Struct({ correction: Model, diagnosis: Schema.optional(Model) }),
   objective: Schema.optional(Schema.String),
   acceptanceCriteria: Schema.optional(Schema.Array(Schema.String)),
-  issues: Schema.optional(Schema.Array(Schema.Struct({ url: Schema.String, completes: Schema.Boolean }))),
+  issues: Schema.optional(
+    Schema.Array(Schema.Struct({ url: Schema.String, completes: Schema.Boolean })),
+  ),
   worktree: Schema.optional(Schema.String),
+  verification: Schema.optional(
+    Schema.Struct({
+      require: Schema.optional(Schema.Array(Schema.String)),
+      branchProtection: Schema.optional(Schema.Literals(["enforced", "none"])),
+      reviewsRequired: Schema.optional(Schema.Boolean),
+    }),
+  ),
   budgets: Schema.optional(
     Schema.Struct({
       corrections: Schema.optional(Schema.Number),
@@ -81,15 +99,18 @@ const Payload = Schema.Struct({
     }),
   ),
   stagnationThreshold: Schema.optional(Schema.Number),
+  lock: Schema.optional(Schema.Struct({ leaseMinutes: Schema.optional(Schema.Number) })),
   merge: Schema.optional(
     Schema.Struct({
       authorized: Schema.optional(Schema.Boolean),
       method: Schema.optional(Schema.Literals(["merge", "squash", "rebase"])),
     }),
   ),
+  tdd: Schema.optional(Schema.Struct({ enabled: Schema.optional(Schema.Boolean) })),
   cleanup: Schema.optional(
     Schema.Struct({
       removeWorktree: Schema.optional(Schema.Boolean),
+      removeAdopted: Schema.optional(Schema.Boolean),
       deleteRemoteBranch: Schema.optional(Schema.Boolean),
     }),
   ),
@@ -101,6 +122,7 @@ const Payload = Schema.Struct({
       ),
       timeout: Schema.optional(Schema.String),
       diagnoseRegressions: Schema.optional(Schema.Boolean),
+      cooldownMinutes: Schema.optional(Schema.Number),
     }),
   ),
 });
@@ -111,6 +133,7 @@ const CheckSchema = Schema.Struct({
   required: Schema.Boolean,
   description: Schema.optional(Schema.String),
   url: Schema.optional(Schema.String),
+  stale: Schema.optional(Schema.Boolean),
 });
 
 const FailureSchema = Schema.Struct({
@@ -124,12 +147,38 @@ const FailureSchema = Schema.Struct({
   logRef: Schema.optional(Schema.String),
 });
 
+const TestSchema = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  status: Schema.Literals(["pass", "fail", "skip"]),
+  file: Schema.optional(Schema.String),
+});
+
+const AuthoritySchema = Schema.Struct({
+  expected: Schema.Array(Schema.String),
+  observed: Schema.Array(Schema.String),
+  failed: Schema.Array(Schema.String),
+  missing: Schema.Array(Schema.String),
+  executed: Schema.Boolean,
+  passing: Schema.Boolean,
+});
+
+const RequirementsSchema = Schema.Struct({
+  protection: Schema.Literals(["enforced", "none", "unknown"]),
+  reviewsRequired: Schema.Union([Schema.Boolean, Schema.Literals(["unknown"])]),
+});
+
 const ObservationSchema = Schema.Struct({
   head: Schema.String,
   base: Schema.String,
   state: Schema.Literals(["passing", "failing", "pending", "none", "unknown"]),
   checks: Schema.Array(CheckSchema),
   failures: Schema.Array(FailureSchema),
+  tests: Schema.Array(TestSchema),
+  testsComplete: Schema.Boolean,
+  apiOk: Schema.Boolean,
+  authority: AuthoritySchema,
+  requirements: RequirementsSchema,
   infrastructure: Schema.Boolean,
   evidence: Schema.Literals(["complete", "partial", "missing"]),
   observedAt: Schema.String,
@@ -142,6 +191,39 @@ const SkillUse = Schema.Struct({
   evidence: Schema.String,
 });
 
+const DocumentationRecord = Schema.Struct({
+  required: Schema.Boolean,
+  changedFiles: Schema.Array(Schema.String),
+  reviewed: Schema.Boolean,
+  note: Schema.String,
+});
+
+const AgentOutput = Schema.Struct({
+  hypothesis: Schema.String,
+  evidence: Schema.Array(Schema.String),
+  changes: Schema.Array(Schema.String),
+  expectedEffect: Schema.String,
+  skills: Schema.Array(SkillUse),
+  documentation: DocumentationRecord,
+  redTest: Schema.NullOr(
+    Schema.Struct({
+      required: Schema.Boolean,
+      only: Schema.Boolean,
+      description: Schema.String,
+      expectedFailure: Schema.String,
+    }),
+  ),
+  notes: Schema.Array(Schema.String),
+});
+
+const DiagnosisOutput = Schema.Struct({
+  rootCause: Schema.String,
+  weaknesses: Schema.Array(Schema.String),
+  alternatives: Schema.Array(Schema.String),
+  recommendation: Schema.Array(Schema.String),
+  confidence: Schema.Literals(["low", "medium", "high"]),
+});
+
 const AgentRecord = Schema.Struct({
   role: Schema.Literals(["correction", "red", "diagnosis"]),
   instanceId: Schema.String,
@@ -151,11 +233,7 @@ const AgentRecord = Schema.Struct({
   changes: Schema.Array(Schema.String),
   expectedEffect: Schema.String,
   skills: Schema.Array(SkillUse),
-  documentation: Schema.Struct({
-    required: Schema.Boolean,
-    updated: Schema.Boolean,
-    files: Schema.Array(Schema.String),
-  }),
+  documentation: DocumentationRecord,
   notes: Schema.Array(Schema.String),
 });
 
@@ -181,15 +259,17 @@ const AttemptSchema = Schema.Struct({
   headAfter: Schema.NullOr(Schema.String),
   pushed: Schema.Boolean,
   changedFiles: Schema.Array(Schema.String),
-  diffFingerprint: Schema.NullOr(Schema.String),
+  attemptFingerprint: Schema.NullOr(Schema.String),
+  attemptPatch: Schema.String,
   before: ObservationSchema,
   after: Schema.NullOr(ObservationSchema),
   classification: Schema.NullOr(Schema.String),
   meaningfulChanges: Schema.Boolean,
+  redEvidence: Schema.NullOr(Schema.String),
   notes: Schema.Array(Schema.String),
 });
 
-const Lock = Schema.Struct({
+const LockRecord = Schema.Struct({
   runId: Schema.String,
   owner: Schema.String,
   acquiredAt: Schema.String,
@@ -204,69 +284,48 @@ const WorktreeState = Schema.Struct({
   projectRegistered: Schema.Boolean,
 });
 
+const AvailabilityFailure = Schema.Struct({
+  role: Schema.String,
+  model: Schema.String,
+  reason: Schema.String,
+  at: Schema.String,
+});
+
 const StateSchema = Schema.Struct({
   version: Schema.Number,
   repository: Schema.String,
   number: Schema.Number,
-  lock: Schema.NullOr(Lock),
+  lock: Schema.NullOr(LockRecord),
   stagnation: Schema.Number,
   episodeDiagnosed: Schema.Boolean,
   lastObservation: Schema.NullOr(ObservationSchema),
   lastHead: Schema.NullOr(Schema.String),
+  lastBase: Schema.NullOr(Schema.String),
   worktree: Schema.NullOr(WorktreeState),
   gptCooldownUntil: Schema.NullOr(Schema.String),
   runs: Schema.Number,
+  availabilityFailures: Schema.Array(AvailabilityFailure),
+  escalations: Schema.Array(
+    Schema.Struct({ round: Schema.Number, kind: Schema.String, available: Schema.Boolean, detail: Schema.String }),
+  ),
   updatedAt: Schema.String,
 });
 
-const AgentOutput = Schema.Struct({
-  hypothesis: Schema.String,
-  evidence: Schema.Array(Schema.String),
-  changes: Schema.Array(Schema.String),
-  expectedEffect: Schema.String,
-  skills: Schema.Array(SkillUse),
-  documentation: Schema.Struct({
-    required: Schema.Boolean,
-    updated: Schema.Boolean,
-    files: Schema.Array(Schema.String),
-  }),
-  redTest: Schema.NullOr(
-    Schema.Struct({
-      required: Schema.Boolean,
-      description: Schema.String,
-      expectedFailure: Schema.String,
-      testWritten: Schema.Boolean,
-    }),
-  ),
-  notes: Schema.Array(Schema.String),
-});
-
-const DiagnosisOutput = Schema.Struct({
-  rootCause: Schema.String,
-  weaknesses: Schema.Array(Schema.String),
-  alternatives: Schema.Array(Schema.String),
-  recommendation: Schema.Array(Schema.String),
-  confidence: Schema.Literals(["low", "medium", "high"]),
-});
-
-const OkSchema = Schema.Struct({ ok: Schema.Boolean });
-const WrittenSchema = Schema.Struct({ key: Schema.String, createdAt: Schema.String });
-const RegistrationSchema = Schema.Struct({ registered: Schema.Boolean, detail: Schema.String });
-
-const LockSchema = Schema.Struct({
+const LockResultSchema = Schema.Struct({
   acquired: Schema.Boolean,
   holder: Schema.String,
+  expired: Schema.Boolean,
   reason: Schema.String,
   nowMs: Schema.Number,
   stagnation: Schema.Number,
   episodeDiagnosed: Schema.Boolean,
-  runs: Schema.Number,
 });
 
 const PrSchema = Schema.Struct({
   url: Schema.String,
   state: Schema.String,
   isDraft: Schema.Boolean,
+  isCrossRepository: Schema.Boolean,
   headRefName: Schema.String,
   headRefOid: Schema.String,
   baseRefName: Schema.String,
@@ -278,42 +337,35 @@ const PrSchema = Schema.Struct({
   mergedAt: Schema.NullOr(Schema.String),
   mergeCommit: Schema.NullOr(Schema.Struct({ oid: Schema.String })),
   closingIssuesReferences: Schema.Array(Schema.Struct({ number: Schema.Number })),
-  isCrossRepository: Schema.Boolean,
 });
 
-const WorktreeSchema = Schema.Struct({
+const WorktreeFactsSchema = Schema.Struct({
   ok: Schema.Boolean,
   path: Schema.String,
   mainPath: Schema.String,
+  belongsToRepository: Schema.Boolean,
   created: Schema.Boolean,
   registered: Schema.Boolean,
   head: Schema.String,
   branch: Schema.String,
+  clean: Schema.Boolean,
   reasons: Schema.Array(Schema.String),
-  notes: Schema.Array(Schema.String),
-});
-
-const SkillsSchema = Schema.Struct({
-  diagnosingBugs: Schema.Struct({ requested: Schema.String, path: Schema.NullOr(Schema.String) }),
-  tdd: Schema.Struct({ requested: Schema.String, path: Schema.NullOr(Schema.String) }),
-});
-
-const HistorySchema = Schema.Struct({
-  stagnation: Schema.Number,
-  episodeDiagnosed: Schema.Boolean,
-  lastObservation: Schema.NullOr(ObservationSchema),
-  lastHead: Schema.NullOr(Schema.String),
-  worktree: Schema.NullOr(WorktreeState),
-  gptCooldownUntil: Schema.NullOr(Schema.String),
-  attempts: Schema.Array(AttemptSchema),
 });
 
 const ObserveSchema = Schema.Struct({
   observation: ObservationSchema,
-  requiredKnown: Schema.Boolean,
-  notes: Schema.Array(Schema.String),
   deadlineMs: Schema.Number,
   nowMs: Schema.Number,
+});
+
+const DiffSchema = Schema.Struct({
+  head: Schema.String,
+  headMoved: Schema.Boolean,
+  files: Schema.Array(Schema.String),
+  patch: Schema.String,
+  truncated: Schema.Boolean,
+  fingerprint: Schema.String,
+  dirty: Schema.Boolean,
 });
 
 const PushSchema = Schema.Struct({
@@ -325,20 +377,33 @@ const PushSchema = Schema.Struct({
 
 const EligibilitySchema = Schema.Struct({
   blockers: Schema.Array(Schema.String),
+  state: Schema.String,
   head: Schema.String,
   base: Schema.String,
   mergeable: Schema.String,
   mergeStateStatus: Schema.String,
   reviewDecision: Schema.String,
   isDraft: Schema.Boolean,
-  url: Schema.String,
   mergeCommit: Schema.NullOr(Schema.String),
-  state: Schema.String,
-  documentationRequired: Schema.Boolean,
   changedFiles: Schema.Array(Schema.String),
+  documentationRequired: Schema.Boolean,
+  documentationAccepted: Schema.Boolean,
   closingRefsPresent: Schema.Boolean,
   body: Schema.String,
-  closingRefs: Schema.Array(Schema.Struct({ number: Schema.Number })),
+  authority: AuthoritySchema,
+  requirements: RequirementsSchema,
+  ciState: Schema.String,
+  ciApiOk: Schema.Boolean,
+  approvalCommit: Schema.NullOr(Schema.String),
+});
+
+const IssueSchema = Schema.Struct({
+  url: Schema.String,
+  expectedClose: Schema.Boolean,
+  state: Schema.String,
+  closed: Schema.Boolean,
+  commented: Schema.Boolean,
+  commentError: Schema.NullOr(Schema.String),
 });
 
 const CleanupSchema = Schema.Struct({
@@ -346,23 +411,23 @@ const CleanupSchema = Schema.Struct({
   removed: Schema.Boolean,
   branchDeleted: Schema.Boolean,
   remoteBranchDeleted: Schema.Boolean,
+  removedProject: Schema.Boolean,
   reasons: Schema.Array(Schema.String),
 });
-
-const IssueResultSchema = Schema.Array(
-  Schema.Struct({
-    url: Schema.String,
-    expectedClose: Schema.Boolean,
-    state: Schema.String,
-    closed: Schema.Boolean,
-  }),
-);
 
 const ResultSchema = Schema.Struct({
   repository: Schema.String,
   pullRequest: Schema.Number,
   url: Schema.String,
   status: Schema.Literals(["merged", "ready", "blocked", "budget-exhausted"]),
+  delivery: Schema.Literals([
+    "ready",
+    "merged-validated",
+    "merged-ci-failed",
+    "merged-unverified",
+    "blocked",
+    "budget-exhausted",
+  ]),
   validated: Schema.Boolean,
   head: Schema.String,
   baseBranch: Schema.String,
@@ -371,6 +436,8 @@ const ResultSchema = Schema.Struct({
     state: Schema.String,
     evidence: Schema.String,
     head: Schema.String,
+    apiOk: Schema.Boolean,
+    authority: AuthoritySchema,
     checks: Schema.Array(CheckSchema),
   }),
   postMergeCi: Schema.NullOr(
@@ -385,12 +452,7 @@ const ResultSchema = Schema.Struct({
   corrections: Schema.Number,
   stagnation: Schema.Number,
   progressHistory: Schema.Array(
-    Schema.Struct({
-      round: Schema.Number,
-      classification: Schema.String,
-      before: Schema.Array(Schema.String),
-      after: Schema.Array(Schema.String),
-    }),
+    Schema.Struct({ round: Schema.Number, classification: Schema.String, before: Schema.Array(Schema.String), after: Schema.Array(Schema.String) }),
   ),
   models: Schema.Array(
     Schema.Struct({ role: Schema.String, instanceId: Schema.String, model: Schema.String, used: Schema.Boolean }),
@@ -403,7 +465,7 @@ const ResultSchema = Schema.Struct({
     Schema.Struct({ role: Schema.String, model: Schema.String, reason: Schema.String }),
   ),
   changes: Schema.Array(Schema.String),
-  issues: IssueResultSchema,
+  issues: Schema.Array(IssueSchema),
   cleanup: CleanupSchema,
   blockers: Schema.Array(Schema.String),
   memoryKey: Schema.String,
@@ -412,174 +474,109 @@ const ResultSchema = Schema.Struct({
 });
 
 // ---------------------------------------------------------------------------
-// Process helpers (run inside step effects only).
+// Small helpers.
 // ---------------------------------------------------------------------------
 
-interface ExecResult {
-  ok: boolean;
-  stdout: string;
-  stderr: string;
-  status?: number;
-}
+const OkSchema = Schema.Struct({ ok: Schema.Boolean });
+const WrittenSchema = Schema.Struct({ key: Schema.String, createdAt: Schema.String });
+const RegistrationSchema = Schema.Struct({ registered: Schema.Boolean, detail: Schema.String });
 
-function exec(
-  command: string,
-  args: string[],
-  options: { cwd?: string; env?: Record<string, string>; timeout?: number; input?: string } = {},
-): ExecResult {
-  try {
-    const stdout = execFileSync(command, args, {
-      encoding: "utf8",
-      cwd: options.cwd,
-      env: { ...process.env, ...(options.env ?? {}) },
-      input: options.input,
-      timeout: options.timeout ?? 120_000,
-      maxBuffer: 32 * 1024 * 1024,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    return { ok: true, stdout: String(stdout).trim(), stderr: "" };
-  } catch (error) {
-    const cause = error as { stdout?: unknown; stderr?: unknown; message?: string; status?: number };
-    return {
-      ok: false,
-      stdout: String(cause.stdout ?? "").trim(),
-      stderr: String(cause.stderr ?? cause.message ?? "").trim(),
-      status: typeof cause.status === "number" ? cause.status : undefined,
-    };
-  }
-}
-
-function gh(args: string[], options: { input?: string; timeout?: number } = {}): ExecResult {
-  return exec("gh", args, options);
-}
-
-function execFileAsync(command: string, args: string[], timeout = 120_000): Promise<ExecResult> {
-  return new Promise((resolve) => {
-    execFile(
-      command,
-      args,
-      { encoding: "utf8", timeout, maxBuffer: 8 * 1024 * 1024, env: process.env },
-      (error, stdout, stderr) => {
-        const out = String(stdout ?? "").trim();
-        const err = String(stderr ?? "").trim();
-        if (error) {
-          resolve({
-            ok: false,
-            stdout: out,
-            stderr: err || String(error.message ?? ""),
-            status: typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : undefined,
-          });
-          return;
-        }
-        resolve({ ok: true, stdout: out, stderr: err });
-      },
-    );
-  });
-}
-
-/**
- * Registers the worktree as a T3 project without blocking the server loop: the
- * CLI calls back into the same server, so a synchronous call would time out.
- */
-async function registerProject(path: string, title: string): Promise<{ registered: boolean; detail: string }> {
-  const t3 = t3Bin();
-  if (!t3) return { registered: false, detail: "t3 CLI not found" };
-  const result = await execFileAsync(t3, ["project", "add", "--title", title, path], 90_000);
-  const registered = result.ok || /already|exist/i.test(`${result.stderr} ${result.stdout}`);
-  return {
-    registered,
-    detail: registered ? "project registered or already present" : (result.stderr || result.stdout).slice(0, 500),
-  };
-}
-
-function parseJson<T>(text: string): T | undefined {
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    return undefined;
-  }
-}
-
-function circleCiToken(): string | undefined {
-  const fromEnv = process.env.CIRCLE_TOKEN ?? process.env.CIRCLECI_TOKEN;
-  if (fromEnv) return fromEnv;
-  const file = join(homedir(), ".circleci", "api-token");
-  if (existsSync(file)) {
-    const value = readFileSync(file, "utf8").trim();
-    if (value) return value;
-  }
-  return undefined;
-}
-
-function circleCi(args: string[]): ExecResult {
-  const token = circleCiToken();
-  if (!token) return { ok: false, stdout: "", stderr: "no CircleCI token" };
-  return exec("circleci", args, { env: { CIRCLE_TOKEN: token }, timeout: 120_000 });
-}
-
-function t3Bin(): string | undefined {
-  const candidates = [
-    process.env.T3_BIN,
-    join(homedir(), ".t3", "bin", "t3"),
-    "/opt/homebrew/bin/t3",
-    "/usr/local/bin/t3",
-  ];
-  for (const candidate of candidates) {
-    if (candidate && existsSync(candidate)) return candidate;
-  }
-  const which = exec("sh", ["-lc", "command -v t3"]);
-  return which.ok && which.stdout ? which.stdout : undefined;
-}
-
-function prUrl(repository: string, number: number): string {
-  return `https://github.com/${repository}/pull/${number}`;
+function io<A>(fn: (signal: AbortSignal) => Promise<A>) {
+  return Effect.tryPromise({ try: fn, catch: (error: unknown) => String(error) });
 }
 
 function stateKey(repository: string, number: number): string {
-  return `pr-delivery/v1/${repository}#${number}/state`;
+  return `pr-delivery/v2/${normalizeRepository(repository)}#${number}/state`;
+}
+
+// Version-independent: every future workflow version shares this lock.
+function lockKey(repository: string, number: number): string {
+  return prLockKey(repository, number);
 }
 
 function attemptsPrefix(repository: string, number: number): string {
-  return `pr-delivery/v1/${repository}#${number}/attempts/`;
+  return `pr-delivery/v2/${normalizeRepository(repository)}#${number}/attempts/`;
 }
 
 function attemptKey(repository: string, number: number, id: string): string {
   return `${attemptsPrefix(repository, number)}${id}`;
 }
 
-function planOf(payload: any): any {
+function prUrl(repository: string, number: number): string {
+  return `https://github.com/${repository}/pull/${number}`;
+}
+
+function numberInRange(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+interface Plan {
+  corrections: number;
+  infrastructureRetries: number;
+  inconclusive: number;
+  maxMinutes: number;
+  ciPollSeconds: number;
+  ciTimeoutMinutes: number;
+  postMergeTimeoutMinutes: number;
+  stagnationThreshold: number;
+  leaseMinutes: number;
+  mergeAuthorized: boolean;
+  mergeMethod: "merge" | "squash" | "rebase";
+  tdd: boolean;
+  runtimeMode: string;
+  agentTimeout: string;
+  diagnoseRegressions: boolean;
+  cooldownMinutes: number;
+  removeWorktree: boolean;
+  removeAdopted: boolean;
+  deleteRemoteBranch: boolean;
+  commentOnIssues: boolean;
+  require: string[];
+  protectionPolicy: "enforced" | "none" | undefined;
+  reviewsPolicy: boolean | undefined;
+}
+
+function planOf(payload: any): Plan {
   return {
-    corrections: payload.budgets?.corrections ?? 6,
-    infrastructureRetries: payload.budgets?.infrastructureRetries ?? 2,
-    inconclusive: payload.budgets?.inconclusive ?? 4,
-    maxMinutes: payload.budgets?.maxMinutes ?? 240,
-    ciPollSeconds: payload.budgets?.ciPollSeconds ?? 60,
-    ciTimeoutMinutes: payload.budgets?.ciTimeoutMinutes ?? 35,
-    postMergeTimeoutMinutes: payload.budgets?.postMergeTimeoutMinutes ?? 35,
-    stagnationThreshold: payload.stagnationThreshold ?? 2,
-    leaseMinutes: 180,
+    corrections: numberInRange(payload.budgets?.corrections, 6, 0, 50),
+    infrastructureRetries: numberInRange(payload.budgets?.infrastructureRetries, 2, 0, 10),
+    inconclusive: numberInRange(payload.budgets?.inconclusive, 4, 0, 20),
+    maxMinutes: numberInRange(payload.budgets?.maxMinutes, 240, 5, 1440),
+    ciPollSeconds: numberInRange(payload.budgets?.ciPollSeconds, 60, 10, 3600),
+    ciTimeoutMinutes: numberInRange(payload.budgets?.ciTimeoutMinutes, 35, 1, 1440),
+    postMergeTimeoutMinutes: numberInRange(payload.budgets?.postMergeTimeoutMinutes, 35, 1, 1440),
+    stagnationThreshold: numberInRange(payload.stagnationThreshold, 2, 2, 10),
+    leaseMinutes: numberInRange(payload.lock?.leaseMinutes, 180, 15, 1440),
     mergeAuthorized: payload.merge?.authorized === true,
     mergeMethod: payload.merge?.method ?? "squash",
+    tdd: payload.tdd?.enabled === true,
     runtimeMode: payload.agent?.runtimeMode ?? "auto",
     agentTimeout: payload.agent?.timeout ?? "45 minutes",
     diagnoseRegressions: payload.agent?.diagnoseRegressions === true,
+    cooldownMinutes: numberInRange(payload.agent?.cooldownMinutes, 30, 1, 1440),
     removeWorktree: payload.cleanup?.removeWorktree ?? true,
-    deleteRemoteBranch: payload.cleanup?.deleteRemoteBranch ?? false,
+    removeAdopted: payload.cleanup?.removeAdopted === true,
+    deleteRemoteBranch: payload.cleanup?.deleteRemoteBranch === true,
     commentOnIssues: payload.comment?.onIssues === true,
+    require: Array.isArray(payload.verification?.require) ? payload.verification.require : [],
+    protectionPolicy: payload.verification?.branchProtection,
+    reviewsPolicy: payload.verification?.reviewsRequired,
   };
 }
 
-function makeResult(payload: any, status: "merged" | "ready" | "blocked" | "budget-exhausted", overrides: Record<string, unknown> = {}): any {
+function makeResult(payload: any, status: ResultSchemaValue, overrides: Record<string, unknown> = {}): any {
   return {
     repository: payload.repository,
     pullRequest: payload.pullRequest,
     url: prUrl(payload.repository, payload.pullRequest),
     status,
+    delivery: status === "merged" ? "merged-unverified" : status,
     validated: false,
     head: "",
     baseBranch: "",
     mergeCommit: null,
-    preMergeCi: { state: "unknown", evidence: "missing", head: "", checks: [] },
+    preMergeCi: { state: "unknown", evidence: "missing", head: "", apiOk: false, authority: emptyAuthority(), checks: [] },
     postMergeCi: null,
     corrections: 0,
     stagnation: 0,
@@ -594,8 +591,17 @@ function makeResult(payload: any, status: "merged" | "ready" | "blocked" | "budg
       expectedClose: issue.completes,
       state: "unknown",
       closed: false,
+      commented: false,
+      commentError: null,
     })),
-    cleanup: { worktree: "", removed: false, branchDeleted: false, remoteBranchDeleted: false, reasons: [] },
+    cleanup: {
+      worktree: "",
+      removed: false,
+      branchDeleted: false,
+      remoteBranchDeleted: false,
+      removedProject: false,
+      reasons: [],
+    },
     blockers: [],
     memoryKey: stateKey(payload.repository, payload.pullRequest),
     historyCount: 0,
@@ -604,14 +610,29 @@ function makeResult(payload: any, status: "merged" | "ready" | "blocked" | "budg
   };
 }
 
+type ResultSchemaValue = "merged" | "ready" | "blocked" | "budget-exhausted";
+
+function emptyAuthority(): CiAuthority {
+  return { expected: [], observed: [], failed: [], missing: [], executed: false, passing: false };
+}
+
+function jsonOf<T>(text: string): T | undefined {
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return undefined;
+  }
+}
+
 // ---------------------------------------------------------------------------
-// GitHub and CircleCI reads.
+// GitHub / CircleCI reads.
 // ---------------------------------------------------------------------------
 
 interface PullRequestData {
   url: string;
   state: string;
   isDraft: boolean;
+  isCrossRepository: boolean;
   headRefName: string;
   headRefOid: string;
   baseRefName: string;
@@ -623,51 +644,24 @@ interface PullRequestData {
   mergedAt: string | null;
   mergeCommit: { oid: string } | null;
   closingIssuesReferences: Array<{ number: number }>;
-  isCrossRepository: boolean;
 }
 
-function readPullRequest(repository: string, number: number): { ok: true; pr: PullRequestData } | { ok: false; error: string } {
-  const result = gh([
+async function readPr(repository: string, number: number): Promise<{ ok: true; pr: PullRequestData } | { ok: false; error: string }> {
+  const result = await gh([
     "pr",
     "view",
     String(number),
     "--repo",
     repository,
     "--json",
-    "url,state,isDraft,headRefName,headRefOid,baseRefName,title,body,mergeStateStatus,mergeable,reviewDecision,mergedAt,mergeCommit,closingIssuesReferences,isCrossRepository",
+    "url,state,isDraft,isCrossRepository,headRefName,headRefOid,baseRefName,title,body,mergeStateStatus,mergeable,reviewDecision,mergedAt,mergeCommit,closingIssuesReferences",
   ]);
   if (!result.ok) return { ok: false, error: result.stderr || result.stdout || "gh pr view failed" };
-  const pr = parseJson<PullRequestData>(result.stdout);
-  if (!pr) return { ok: false, error: "gh pr view returned invalid JSON" };
-  return { ok: true, pr };
-}
-
-function requiredContexts(repository: string, base: string): { contexts: string[] | null; notes: string[] } {
-  const result = gh(["api", `repos/${repository}/branches/${base}/protection/required_status_checks`]);
-  if (!result.ok) {
-    return { contexts: null, notes: ["branch protection is unavailable; every reported check is required"] };
+  try {
+    return { ok: true, pr: JSON.parse(result.stdout) as PullRequestData };
+  } catch {
+    return { ok: false, error: "gh pr view returned invalid JSON" };
   }
-  const data = parseJson<{ contexts?: string[]; checks?: Array<{ context: string }> }>(result.stdout);
-  if (!data) return { contexts: null, notes: ["branch protection response was not valid JSON"] };
-  return {
-    contexts: [...new Set([...(data.contexts ?? []), ...(data.checks ?? []).map((check) => check.context)])],
-    notes: [],
-  };
-}
-
-function reviewsRequired(repository: string, base: string): boolean {
-  return gh(["api", `repos/${repository}/branches/${base}/protection/required_pull_request_reviews`]).ok;
-}
-
-function latestApprovalCommit(repository: string, number: number): string | null {
-  const result = gh(["api", `repos/${repository}/pulls/${number}/reviews?per_page=100`]);
-  if (!result.ok) return null;
-  const reviews = parseJson<Array<{ state: string; commit_id?: string | null; submitted_at: string }>>(result.stdout);
-  if (!reviews) return null;
-  const approvals = reviews
-    .filter((review) => review.state === "APPROVED" && review.commit_id)
-    .sort((a, b) => String(a.submitted_at).localeCompare(String(b.submitted_at)));
-  return approvals.length > 0 ? approvals[approvals.length - 1].commit_id ?? null : null;
 }
 
 interface StatusEntry {
@@ -675,6 +669,7 @@ interface StatusEntry {
   state: string;
   description?: string;
   target_url?: string;
+  updated_at?: string;
 }
 
 interface CheckRunEntry {
@@ -682,6 +677,7 @@ interface CheckRunEntry {
   status: string;
   conclusion: string | null;
   details_url?: string;
+  completed_at?: string;
   output?: { title?: string; summary?: string; text?: string };
 }
 
@@ -692,12 +688,13 @@ function bucketOfStatus(state: string): CheckResult["bucket"] {
   return "unknown";
 }
 
-function bucketOfCheck(run: CheckRunEntry): CheckResult["bucket"] {
+function bucketOfRun(run: CheckRunEntry): CheckResult["bucket"] {
   if (run.status !== "completed") return "pending";
   switch (run.conclusion) {
     case "success":
-    case "neutral":
       return "pass";
+    case "neutral":
+      return "skip";
     case "failure":
     case "timed_out":
     case "action_required":
@@ -713,241 +710,340 @@ function bucketOfCheck(run: CheckRunEntry): CheckResult["bucket"] {
   }
 }
 
-function listChecks(repository: string, sha: string, base: string): {
-  checks: CheckResult[];
-  runs: CheckRunEntry[];
-  requiredKnown: boolean;
-  notes: string[];
-} {
-  const notes: string[] = [];
-  const statusResult = gh(["api", `repos/${repository}/commits/${sha}/status?per_page=100`]);
-  const statuses = statusResult.ok
-    ? (parseJson<{ statuses?: StatusEntry[] }>(statusResult.stdout)?.statuses ?? [])
-    : [];
-  if (!statusResult.ok) notes.push("commit statuses could not be read");
-
-  const runsResult = gh(["api", `repos/${repository}/commits/${sha}/check-runs?per_page=100`]);
-  const runs = runsResult.ok
-    ? (parseJson<{ check_runs?: CheckRunEntry[] }>(runsResult.stdout)?.check_runs ?? [])
-    : [];
-  if (!runsResult.ok) notes.push("check runs could not be read");
-
-  const protection = requiredContexts(repository, base);
-  notes.push(...protection.notes);
-  const requiredSet = protection.contexts === null ? null : new Set(protection.contexts);
-
-  const checks: CheckResult[] = [
-    ...statuses.map((status) => ({
-      name: status.context,
-      bucket: bucketOfStatus(status.state),
-      required: requiredSet === null ? true : requiredSet.has(status.context),
-      ...(status.description ? { description: status.description } : {}),
-      ...(status.target_url ? { url: status.target_url } : {}),
-    })),
-    ...runs.map((run) => ({
-      name: run.name,
-      bucket: bucketOfCheck(run),
-      required: requiredSet === null ? true : requiredSet.has(run.name),
-      ...(run.output?.title ? { description: run.output.title } : {}),
-      ...(run.details_url ? { url: run.details_url } : {}),
-    })),
-  ];
-  return { checks, runs, requiredKnown: protection.contexts !== null, notes };
+async function commitCommittedAt(repository: string, sha: string): Promise<number | null> {
+  const result = await gh(["api", `repos/${repository}/commits/${sha}`]);
+  if (!result.ok) return null;
+  try {
+    const data = JSON.parse(result.stdout) as { commit?: { committer?: { date?: string } } };
+    const date = data.commit?.committer?.date;
+    return date ? Date.parse(date) : null;
+  } catch {
+    return null;
+  }
 }
 
-function gatherCheckEvidence(check: CheckResult, run: CheckRunEntry | undefined): {
-  text: string;
-  logRef: string;
-  ids: ReturnType<typeof parseCircleCiIds>;
-} {
+interface ProtectionFacts {
+  protection: "enforced" | "none" | "unknown";
+  contexts: string[] | null;
+  reviewsRequired: boolean | "unknown";
+  notes: string[];
+}
+
+async function protectionFacts(
+  repository: string,
+  base: string,
+  policy: "enforced" | "none" | undefined,
+  reviewsPolicy: boolean | undefined,
+): Promise<ProtectionFacts> {
+  const notes: string[] = [];
+  const status = await gh(["api", `repos/${repository}/branches/${base}/protection/required_status_checks`]);
+  let protection: "enforced" | "none" | "unknown";
+  let contexts: string[] | null = null;
+  if (status.ok) {
+    protection = "enforced";
+    try {
+      const data = jsonOf<{ contexts?: string[]; checks?: Array<{ context: string }> }>(status.stdout) ?? {};
+      contexts = [...new Set([...(data.contexts ?? []), ...(data.checks ?? []).map((item) => item.context)])];
+    } catch {
+      protection = "unknown";
+      notes.push("branch protection response was not valid JSON");
+    }
+  } else if (status.status === 404) {
+    protection = "none";
+  } else {
+    protection = "unknown";
+    notes.push(`branch protection is unavailable (${status.status ?? "network"}); caller policy is required`);
+  }
+  if (policy) {
+    protection = policy;
+    if (policy === "none") contexts = null;
+  }
+
+  let reviews: boolean | "unknown";
+  if (reviewsPolicy !== undefined) {
+    reviews = reviewsPolicy;
+  } else if (protection === "none") {
+    reviews = false;
+  } else if (protection === "unknown") {
+    reviews = "unknown";
+  } else {
+    const required = await gh(["api", `repos/${repository}/branches/${base}/protection/required_pull_request_reviews`]);
+    reviews = required.ok ? true : required.status === 404 ? false : "unknown";
+    if (reviews === "unknown") notes.push("required review policy is unavailable");
+  }
+  return { protection, contexts, reviewsRequired: reviews, notes };
+}
+
+interface CiFacts {
+  ok: boolean;
+  checks: CheckResult[];
+  failures: FailureEvidence[];
+  tests: TestRecord[];
+  testsComplete: boolean;
+  authority: CiAuthority;
+  requirements: CiRequirements;
+  infrastructure: boolean;
+  evidence: "complete" | "partial" | "missing";
+  notes: string[];
+  error?: string;
+}
+
+function circleCiToken(): string | undefined {
+  const fromEnv = process.env.CIRCLE_TOKEN ?? process.env.CIRCLECI_TOKEN;
+  if (fromEnv) return fromEnv;
+  const file = join(homedir(), ".circleci", "api-token");
+  if (existsSync(file)) {
+    try {
+      const value = readFileSync(file, "utf8").trim();
+      if (value) return value;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+async function circleCi(args: string[], signal: AbortSignal): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  const token = circleCiToken();
+  if (!token) return { ok: false, stdout: "", stderr: "no CircleCI token" };
+  return execAsync("circleci", args, { env: { CIRCLE_TOKEN: token }, timeout: 120_000, signal });
+}
+
+async function gatherEvidence(check: CheckResult, run: CheckRunEntry | undefined, signal: AbortSignal) {
   const ids = parseCircleCiIds(check.url, check.description);
   const parts: string[] = [];
   if (check.description) parts.push(check.description);
   if (run?.output?.summary) parts.push(run.output.summary);
   if (run?.output?.text) parts.push(run.output.text);
-
   let logRef = check.url ?? "";
   if (ids.runId) {
     logRef = `circleci:run/${ids.runId}`;
-    const report = circleCi(["run", "get", ids.runId, "--failure-report"]);
-    if (report.ok && report.stdout) parts.push(report.stdout.slice(-8_000));
+    const report = await circleCi(["run", "get", ids.runId, "--failure-report"], signal);
+    if (report.ok && report.stdout) parts.push(report.stdout.slice(-12_000));
     else if (report.stderr) parts.push(report.stderr.slice(0, 500));
   }
   if (ids.jobId && parts.join("\n").length < 500) {
-    const output = circleCi(["job", "output", "list", ids.jobId]);
+    const output = await circleCi(["job", "output", "list", ids.jobId], signal);
     if (output.ok && output.stdout) {
       logRef = logRef || `circleci:job/${ids.jobId}`;
-      parts.push(output.stdout.slice(-8_000));
+      parts.push(output.stdout.slice(-12_000));
     }
   }
-  return { text: redactSecrets(parts.join("\n")).slice(-16_000), logRef, ids };
+  const text = redactSecrets(parts.join("\n")).slice(-20_000);
+  return { ids, text, logRef };
 }
 
-interface ObserveResult {
-  observation: Observation;
-  requiredKnown: boolean;
-  notes: string[];
-  deadlineMs: number;
-  nowMs: number;
-}
+async function inspectCi(input: {
+  repository: string;
+  sha: string;
+  base: string;
+  required: string[];
+  protectionPolicy: "enforced" | "none" | undefined;
+  reviewsPolicy: boolean | undefined;
+  signal: AbortSignal;
+}): Promise<CiFacts> {
+  const notes: string[] = [];
+  const protection = await protectionFacts(input.repository, input.base, input.protectionPolicy, input.reviewsPolicy);
+  notes.push(...protection.notes);
 
-function observeCi(repository: string, sha: string, base: string, deadlineMs: number, timeoutMinutes: number): ObserveResult {
-  const now = Date.now();
-  const deadline = deadlineMs > 0 ? deadlineMs : now + timeoutMinutes * 60_000;
-  const listed = listChecks(repository, sha, base);
-  const required = listed.checks.filter((check) => check.required);
-  const circle = listed.checks.filter(
-    (check) => /circleci/i.test(check.name) || /circleci/i.test(check.url ?? ""),
-  );
+  const statusResult = await gh(["api", `repos/${input.repository}/commits/${input.sha}/status?per_page=100`]);
+  const runsResult = await gh(["api", `repos/${input.repository}/commits/${input.sha}/check-runs?per_page=100`]);
+  if (!statusResult.ok && !runsResult.ok) {
+    return {
+      ok: false,
+      checks: [],
+      failures: [],
+      tests: [],
+      testsComplete: false,
+      authority: emptyAuthority(),
+      requirements: { protection: protection.protection, reviewsRequired: protection.reviewsRequired },
+      infrastructure: false,
+      evidence: "missing",
+      notes,
+      error: "both GitHub status endpoints failed",
+    };
+  }
+  const statuses = statusResult.ok ? jsonOf<{ statuses?: StatusEntry[] }>(statusResult.stdout)?.statuses ?? [] : [];
+  const runs = runsResult.ok ? jsonOf<{ check_runs?: CheckRunEntry[] }>(runsResult.stdout)?.check_runs ?? [] : [];
+  if (!statusResult.ok) notes.push("commit statuses could not be read");
+  if (!runsResult.ok) notes.push("check runs could not be read");
 
+  const committedAt = await commitCommittedAt(input.repository, input.sha);
+  if (committedAt === null) notes.push("commit metadata could not be read; results cannot be proven current");
+  const requiredSet = protection.contexts === null ? null : new Set(protection.contexts);
+  const staleBefore = committedAt === null ? null : committedAt - 5 * 60_000;
+  const observedChecks: CheckResult[] = [
+    ...statuses.map((status) => {
+      const updated = status.updated_at ? Date.parse(status.updated_at) : NaN;
+      return {
+        name: status.context,
+        bucket: bucketOfStatus(status.state),
+        required: requiredSet === null ? true : requiredSet.has(status.context),
+        ...(status.description ? { description: status.description } : {}),
+        ...(status.target_url ? { url: status.target_url } : {}),
+        ...(staleBefore !== null && Number.isFinite(updated) && updated < staleBefore ? { stale: true } : {}),
+      };
+    }),
+    ...runs.map((run) => {
+      const updated = run.completed_at ? Date.parse(run.completed_at) : NaN;
+      return {
+        name: run.name,
+        bucket: bucketOfRun(run),
+        required: requiredSet === null ? true : requiredSet.has(run.name),
+        ...(run.output?.title ? { description: run.output.title } : {}),
+        ...(run.details_url ? { url: run.details_url } : {}),
+        ...(staleBefore !== null && Number.isFinite(updated) && updated < staleBefore ? { stale: true } : {}),
+      };
+    }),
+  ];
+
+  // Stale results are not execution evidence.
+  const checks = observedChecks.map((check) => (check.stale ? { ...check, bucket: "unknown" as const } : check));
+  const circle = checks.filter((check) => /circleci/i.test(check.name) || /circleci/i.test(check.url ?? ""));
+  const expected = input.required.length > 0 ? input.required : circle.map((check) => check.name);
+  const observedNames = new Set(circle.map((check) => check.name));
+  const missing = expected.filter((name) => !observedNames.has(name));
+  const failed = circle
+    .filter((check) => check.bucket !== "pass")
+    .map((check) => check.name);
+  const passingExpected = expected.filter((name) => {
+    const found = circle.find((check) => check.name === name);
+    return found?.bucket === "pass" && !found.stale;
+  });
+  const authority: CiAuthority = {
+    expected,
+    observed: [...observedNames],
+    failed: [...new Set(failed)],
+    missing,
+    executed: expected.length > 0 && missing.length === 0 && failed.length === 0 && passingExpected.length === expected.length,
+    passing: expected.length > 0 && missing.length === 0 && failed.length === 0 && passingExpected.length === expected.length,
+  };
+
+  const requiredChecks = checks.filter((check) => check.required);
   let state: Observation["state"];
-  if (listed.checks.length === 0) state = "none";
-  else if (required.some((check) => check.bucket === "pending")) state = "pending";
-  else if (required.some((check) => check.bucket === "fail" || check.bucket === "cancel")) state = "failing";
-  else if (required.some((check) => check.bucket === "skip" || check.bucket === "unknown")) state = "unknown";
-  else if (required.length > 0 && required.every((check) => check.bucket === "pass")) {
-    state = circle.length > 0 ? "passing" : "unknown";
-  } else state = "unknown";
+  if (checks.length === 0) state = "none";
+  else if (requiredChecks.some((check) => check.bucket === "pending")) state = "pending";
+  else if (requiredChecks.some((check) => check.bucket === "fail" || check.bucket === "cancel")) state = "failing";
+  else if (requiredChecks.some((check) => check.bucket === "skip" || check.bucket === "unknown" || check.stale)) state = "unknown";
+  else if (!authority.executed) state = "unknown";
+  else if (requiredChecks.every((check) => check.bucket === "pass")) state = "passing";
+  else state = "unknown";
 
-  const failing = required.filter(
-    (check) => check.bucket === "fail" || check.bucket === "cancel" || check.bucket === "unknown",
-  );
+  const failing = requiredChecks.filter((check) => check.bucket !== "pass");
   const failures: FailureEvidence[] = [];
-  let complete = 0;
-  let partial = 0;
+  const tests: TestRecord[] = [];
+  let testLogs = 0;
+  let completeLogs = 0;
   for (const check of failing) {
-    const run = listed.runs.find((candidate) => candidate.name === check.name);
-    const evidence = gatherCheckEvidence(check, run);
-    for (const failure of extractFailures(check.name, evidence.text, evidence.ids)) {
-      failures.push({ ...failure, logRef: evidence.logRef || undefined });
-    }
-    if (evidence.text.length > 200) complete += 1;
-    else if (evidence.text.length > 0) partial += 1;
+    const run = runs.find((candidate) => candidate.name === check.name);
+    const evidence = await gatherEvidence(check, run, input.signal);
+    const extracted = extractFailures(check.name, evidence.text, evidence.ids);
+    failures.push(...extracted.map((failure) => ({ ...failure, logRef: evidence.logRef || undefined })));
+    const parsed = extractTests(check.name, evidence.text);
+    tests.push(...parsed.tests);
+    if (evidence.text.length > 200) completeLogs += 1;
+    else if (evidence.text.length > 0) testLogs += 1;
+    if (parsed.complete) testLogs += 1;
   }
-  const unique = uniqueFailures(failures);
+  const uniqueTests = [...new Map(tests.map((test) => [test.id, test])).values()];
+  const testsComplete =
+    uniqueTests.length > 0 &&
+    uniqueTests.some((test) => test.status === "fail") &&
+    failing.every((check) => !/lint|typecheck|tsc|eslint|build/i.test(`${check.name} ${check.description ?? ""}`)) &&
+    completeLogs === failing.length;
   const infrastructure =
     state === "failing" &&
     failing.length > 0 &&
     failing.every((check) => {
       if (check.bucket === "cancel") return true;
-      const text = unique
+      const text = failures
         .filter((failure) => failure.check === check.name)
         .map((failure) => `${failure.message} ${failure.signature}`)
         .join(" ");
       return looksInfrastructure(text);
     });
-  const evidence: Observation["evidence"] =
-    failing.length === 0 ? "complete" : complete === failing.length ? "complete" : partial > 0 ? "partial" : "missing";
+  const evidence: CiFacts["evidence"] =
+    failing.length === 0
+      ? "complete"
+      : completeLogs === failing.length
+        ? "complete"
+        : testLogs > 0
+          ? "partial"
+          : "missing";
 
+  const uniqueFailures = [...new Map(failures.map((failure) => [failureId(failure), failure])).values()];
+  return {
+    ok: committedAt !== null,
+    checks,
+    failures: uniqueFailures,
+    tests: uniqueTests,
+    testsComplete,
+    authority,
+    requirements: { protection: protection.protection, reviewsRequired: protection.reviewsRequired },
+    infrastructure,
+    evidence,
+    notes,
+  };
+}
+
+async function observe(input: {
+  repository: string;
+  number: number;
+  sha: string;
+  base: string;
+  required: string[];
+  protectionPolicy: "enforced" | "none" | undefined;
+  reviewsPolicy: boolean | undefined;
+  deadlineMs: number;
+  timeoutMinutes: number;
+  signal: AbortSignal;
+}): Promise<{ observation: Observation; deadlineMs: number; nowMs: number }> {
+  const now = Date.now();
+  const deadline = input.deadlineMs > 0 ? input.deadlineMs : now + input.timeoutMinutes * 60_000;
+  const facts = await inspectCi(input);
   return {
     observation: {
-      head: sha,
-      base,
-      state,
-      checks: listed.checks,
-      failures: unique,
-      infrastructure,
-      evidence,
+      head: input.sha,
+      base: input.base,
+      state: facts.ok ? deriveState(facts) : "unknown",
+      checks: facts.checks,
+      failures: facts.failures,
+      tests: facts.tests,
+      testsComplete: facts.testsComplete,
+      apiOk: facts.ok,
+      authority: facts.authority,
+      requirements: facts.requirements,
+      infrastructure: facts.infrastructure,
+      evidence: facts.evidence,
       observedAt: new Date(now).toISOString(),
     },
-    requiredKnown: listed.requiredKnown,
-    notes: listed.notes,
     deadlineMs: deadline,
     nowMs: now,
   };
 }
 
-// ---------------------------------------------------------------------------
-// Worktree, skills, diffs.
-// ---------------------------------------------------------------------------
-
-interface WorktreeInfo {
-  ok: boolean;
-  path: string;
-  mainPath: string;
-  created: boolean;
-  registered: boolean;
-  head: string;
-  branch: string;
-  reasons: string[];
-  notes: string[];
+function deriveState(facts: CiFacts): Observation["state"] {
+  if (!facts.ok) return "unknown";
+  const requiredChecks = facts.checks.filter((check) => check.required);
+  if (facts.checks.length === 0) return "none";
+  if (requiredChecks.some((check) => check.bucket === "pending")) return "pending";
+  if (requiredChecks.some((check) => check.bucket === "fail" || check.bucket === "cancel")) return "failing";
+  if (requiredChecks.some((check) => check.bucket === "skip" || check.bucket === "unknown" || check.stale)) return "unknown";
+  if (!facts.authority.executed) return "unknown";
+  return requiredChecks.every((check) => check.bucket === "pass") ? "passing" : "unknown";
 }
 
-function prepareWorktree(input: {
-  project: string;
-  repository: string;
-  number: number;
-  requested: string | undefined;
-  wantedHead: string;
-  wantedBranch: string;
-  wantedBase: string;
-}): WorktreeInfo {
-  const failed = (path: string, mainPath: string, reasons: string[]): WorktreeInfo => ({
-    ok: false,
-    path,
-    mainPath,
-    created: false,
-    registered: false,
-    head: "",
-    branch: "",
-    reasons,
-    notes: [],
-  });
+// ---------------------------------------------------------------------------
+// Worktree, skills, registration.
+// ---------------------------------------------------------------------------
 
-  const toplevel = exec("git", ["-C", input.project, "rev-parse", "--show-toplevel"]);
-  if (!toplevel.ok) {
-    return failed(input.requested ?? "", input.project, [`project is not a git repository: ${toplevel.stderr}`]);
-  }
-  const listed = exec("git", ["-C", input.project, "worktree", "list", "--porcelain"]);
-  const mainLine = listed.stdout.split(/\r?\n/).find((line) => line.startsWith("worktree "));
-  const mainPath = mainLine ? mainLine.slice("worktree ".length) : toplevel.stdout;
-  const path = input.requested ?? join(dirname(mainPath), `${basename(mainPath)}-pr-${input.number}`);
-  const reasons: string[] = [];
-  const notes: string[] = [];
-  let created = false;
-
-  const baseFetch = exec("git", ["-C", mainPath, "fetch", "origin", input.wantedBase]);
-  if (!baseFetch.ok) notes.push(`base branch fetch failed: ${baseFetch.stderr}`);
-
-  if (input.requested === undefined && existsSync(path)) {
-    return failed(path, mainPath, [`worktree already exists at ${path}; pass it as payload.worktree to adopt it`]);
-  }
-  if (input.requested !== undefined && !existsSync(path)) {
-    return failed(path, mainPath, [`declared worktree does not exist: ${path}`]);
-  }
-
-  if (!existsSync(path)) {
-    const fetch = exec("git", ["-C", mainPath, "fetch", "origin", input.wantedBranch, input.wantedBase]);
-    if (!fetch.ok) reasons.push(`fetch failed: ${fetch.stderr}`);
-    const present = exec("git", ["-C", mainPath, "cat-file", "-e", `${input.wantedHead}^{commit}`]);
-    if (!present.ok) {
-      const pull = exec("git", ["-C", mainPath, "fetch", "origin", `pull/${input.number}/head`]);
-      if (!pull.ok) reasons.push(`could not fetch the PR head: ${pull.stderr}`);
-    }
-    mkdirSync(dirname(path), { recursive: true });
-    const add = exec("git", ["-C", mainPath, "worktree", "add", "--detach", path, input.wantedHead]);
-    if (!add.ok) return failed(path, mainPath, [...reasons, `worktree add failed: ${add.stderr}`]);
-    created = true;
-  }
-
-  const head = exec("git", ["-C", path, "rev-parse", "HEAD"]);
-  const branch = exec("git", ["-C", path, "rev-parse", "--abbrev-ref", "HEAD"]);
-  const status = exec("git", ["-C", path, "status", "--porcelain"]);
-  const unmerged = exec("git", ["-C", path, "diff", "--name-only", "--diff-filter=U"]);
-  const onBranch = branch.stdout === input.wantedBranch;
-  const detached = branch.stdout === "HEAD" && head.stdout === input.wantedHead;
-  if (head.stdout !== input.wantedHead) {
-    reasons.push(`worktree HEAD ${head.stdout.slice(0, 10)} is not the PR head ${input.wantedHead.slice(0, 10)}`);
-  }
-  if (!onBranch && !detached) {
-    reasons.push(`worktree branch ${branch.stdout} is not ${input.wantedBranch} or a detached HEAD at the PR head`);
-  }
-  if (status.stdout) reasons.push("worktree contains uncommitted changes");
-  if (unmerged.stdout) reasons.push("worktree contains unresolved conflicts");
-
-  let registered = false;
-
-  return { ok: reasons.length === 0, path, mainPath, created, registered, head: head.stdout, branch: branch.stdout, reasons, notes };
+async function registerProject(path: string, title: string): Promise<{ registered: boolean; detail: string }> {
+  const candidates = [process.env.T3_BIN, join(homedir(), ".t3", "bin", "t3"), "/opt/homebrew/bin/t3", "/usr/local/bin/t3"];
+  const bin = candidates.find((candidate) => candidate && existsSync(candidate));
+  if (!bin) return { registered: false, detail: "t3 CLI not found" };
+  const result = await execAsync(bin, ["project", "add", "--title", title, path], { timeout: 90_000 });
+  const registered = result.ok || /already|exist/i.test(`${result.stderr} ${result.stdout}`);
+  return { registered, detail: registered ? "registered or already present" : (result.stderr || result.stdout).slice(0, 500) };
 }
 
 function resolveSkill(name: string, project: string): { requested: string; path: string | null } {
@@ -964,75 +1060,67 @@ function resolveSkill(name: string, project: string): { requested: string; path:
   return { requested: name, path: null };
 }
 
-function readCircleCiConfig(worktree: string): { exists: boolean; jobs: string[]; excerpt: string } {
+async function circleCiConfig(worktree: string): Promise<{ exists: boolean; jobs: string[]; excerpt: string }> {
   if (!worktree) return { exists: false, jobs: [], excerpt: "" };
   const file = join(worktree, ".circleci", "config.yml");
   if (!existsSync(file)) return { exists: false, jobs: [], excerpt: "" };
-  const text = readFileSync(file, "utf8");
+  const text = await readFile(file, "utf8");
   const jobs = [...text.matchAll(/^\s{2}([A-Za-z0-9_-]+):\s*$/gm)].map((match) => match[1]);
   return { exists: true, jobs: [...new Set(jobs)].slice(0, 30), excerpt: text.slice(0, 4_000) };
 }
 
-function diffState(worktree: string, base: string): { files: string[]; patch: string; fingerprint: string } {
-  // Compare against the merge base, not a moving base tip, so base drift is
-  // not mistaken for a PR change.
-  const mergeBase = exec("git", ["-C", worktree, "merge-base", `origin/${base}`, "HEAD"]);
-  const baseline = mergeBase.ok && mergeBase.stdout ? mergeBase.stdout : `origin/${base}`;
-  // Intent-to-add makes new files visible to `git diff` without staging content.
-  exec("git", ["-C", worktree, "add", "-N", "."]);
-  const files = exec("git", ["-C", worktree, "diff", "--name-only", baseline]);
-  const patch = exec("git", ["-C", worktree, "diff", baseline]);
-  return {
-    files: files.stdout ? files.stdout.split(/\r?\n/).filter(Boolean) : [],
-    patch: patch.stdout.slice(0, 20_000),
-    fingerprint: failureId({
-      check: `diff:${baseline}`,
-      kind: "unknown",
-      signature: `${files.stdout}\n${patch.stdout}`.slice(0, 60_000),
-    }),
-  };
+function noteSkillClaims(
+  claims: Array<{ requested: string; resolved: string | null; loading: string; evidence: string }>,
+  resolved: Array<{ requested: string; path: string | null }>,
+): Array<{ requested: string; resolved: string | null; loading: "verified" | "reported" | "unavailable"; evidence: string }> {
+  return claims.map((claim) => {
+    const known = resolved.find((candidate) => candidate.requested === claim.requested);
+    if (!known || !known.path) return { ...claim, resolved: null, loading: "unavailable" as const };
+    return {
+      ...claim,
+      resolved: known.path,
+      loading: claim.loading === "unavailable" ? ("unavailable" as const) : ("reported" as const),
+    };
+  });
 }
 
-function failureDigest(observation: Observation): string {
-  return observation.failures
-    .slice(0, 10)
-    .map((failure) =>
-      [
-        `check: ${failure.check}`,
-        `kind: ${failure.kind}`,
-        `signature: ${failure.signature}`,
-        `message: ${failure.message}`,
-        failure.logRef ? `log: ${failure.logRef}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n"),
-    )
-    .join("\n---\n");
-}
-
-function historyBrief(attempts: any[]): string {
-  return attempts
-    .slice(-8)
-    .map((attempt) =>
-      attemptBriefLine({
-        round: attempt.round,
-        kind: attempt.kind,
-        classification: attempt.classification ?? null,
-        hypothesis: attempt.agent?.hypothesis ?? null,
-        changes: attempt.agent?.changes ?? [],
-        beforeFailures: (attempt.before?.failures ?? []).map((failure: any) => failure.signature).slice(0, 3),
-        afterFailures: (attempt.after?.failures ?? []).map((failure: any) => failure.signature).slice(0, 3),
-        headBefore: attempt.headBefore,
-        headAfter: attempt.headAfter ?? null,
-      }),
-    )
-    .join("\n\n");
-}
+// ---------------------------------------------------------------------------
+// Briefs.
+// ---------------------------------------------------------------------------
 
 function skillLine(skill: { requested: string; path: string | null }): string {
   return skill.path
     ? `- ${skill.requested}: invoke the provider's skill tool for "${skill.requested}". If unavailable, read ${skill.path} and its referenced files yourself.`
     : `- ${skill.requested}: unavailable on this machine. Follow the explicit engineering requirements instead.`;
+}
+
+function failureDigest(observation: Observation): string {
+  const tests = observation.tests
+    .filter((test) => test.status === "fail")
+    .slice(0, 20)
+    .map((test) => `test: ${test.file ?? "?"} :: ${test.name}`);
+  const failures = observation.failures.slice(0, 8).map((failure) =>
+    [`check: ${failure.check}`, `kind: ${failure.kind}`, `signature: ${failure.signature}`, `message: ${failure.message}`, failure.logRef ? `log: ${failure.logRef}` : ""]
+      .filter(Boolean)
+      .join("\n"),
+  );
+  return [...tests, ...failures].join("\n---\n");
+}
+
+function historyBrief(attempts: any[]): string {
+  return attempts.slice(-8).map((attempt) => {
+    const before = (attempt.before?.failures ?? []).map((failure: any) => failure.signature).slice(0, 4);
+    const after = (attempt.after?.failures ?? []).map((failure: any) => failure.signature).slice(0, 4);
+    return [
+      `Attempt ${attempt.round + 1} (${attempt.kind})`,
+      `head ${String(attempt.headBefore).slice(0, 10)}${attempt.headAfter ? ` -> ${String(attempt.headAfter).slice(0, 10)}` : ""}`,
+      `hypothesis: ${attempt.agent?.hypothesis ?? "(none)"}`,
+      `changes: ${(attempt.agent?.changes ?? []).slice(0, 5).join("; ") || "(none)"}`,
+      `failures before: ${before.join(" | ") || "none"}`,
+      `failures after: ${after.join(" | ") || "unverified"}`,
+      `outcome: ${attempt.classification ?? "pending"}`,
+    ].join("\n");
+  }).join("\n\n");
 }
 
 function correctionBrief(input: {
@@ -1041,7 +1129,7 @@ function correctionBrief(input: {
   title: string;
   body: string;
   objective?: string;
-  acceptanceCriteria?: string[];
+  criteria?: string[];
   worktree: string;
   head: string;
   base: string;
@@ -1050,10 +1138,11 @@ function correctionBrief(input: {
   skills: Array<{ requested: string; path: string | null }>;
   diagnosis: { rootCause: string; recommendation: string[]; alternatives: string[] } | null;
   reconsider: boolean;
+  redOnly: boolean;
+  redEvidence?: string;
 }): string {
   return [
-    "You are the CORRECTION step of an autonomous PR delivery workflow.",
-    "You are a fresh session. You receive the workflow's compact memory, not earlier conversations.",
+    "You are the CORRECTION step of an autonomous PR delivery workflow. You are a fresh session; you receive the workflow's compact memory, not earlier conversations.",
     "",
     `Repository: ${input.repository}`,
     `Pull request: #${input.number}`,
@@ -1065,12 +1154,11 @@ function correctionBrief(input: {
     input.title,
     input.body.slice(0, 4_000),
     input.objective ? `\nCaller objective: ${input.objective}` : "",
-    input.acceptanceCriteria?.length
-      ? `\nAcceptance criteria:\n${input.acceptanceCriteria.map((line) => `- ${line}`).join("\n")}`
-      : "",
+    input.criteria?.length ? `\nAcceptance criteria:\n${input.criteria.map((line) => `- ${line}`).join("\n")}` : "",
     "",
     "## Current CircleCI evidence (authoritative)",
     `State: ${input.observation.state}; evidence: ${input.observation.evidence}; head: ${input.observation.head}`,
+    `Expected CircleCI checks: ${input.observation.authority.expected.join(", ") || "(none reported)"}`,
     failureDigest(input.observation) || "No failure detail was retrievable. Investigate the check before changing code.",
     "",
     "## Verified attempt history",
@@ -1084,31 +1172,32 @@ function correctionBrief(input: {
     "",
     "## Your job",
     input.reconsider
-      ? "The workflow detected stagnation. Reconsider the problem from first principles: challenge the previous hypotheses, look for a different root cause, and do not repeat a disproven approach without new evidence."
+      ? "The workflow detected stagnation. Reconsider from first principles, challenge previous hypotheses and do not repeat a disproven approach without new evidence."
       : "Form one evidence-backed hypothesis and implement the smallest targeted correction.",
-    "",
+    input.redOnly
+      ? "TDD RED PHASE: write ONLY a regression test that fails for the current defect. Do not fix it. Set redTest.required=true, redTest.only=true and redTest.expectedFailure to the assertion or test name CircleCI should report."
+      : "",
+    input.redEvidence ? `The red state was verified in CI:\n${input.redEvidence}\nNow implement the correction.` : "",
     input.diagnosis
       ? [
           "## Specialist diagnosis",
           `Root cause: ${input.diagnosis.rootCause}`,
           `Recommendation:\n${input.diagnosis.recommendation.map((line) => `- ${line}`).join("\n")}`,
-          `Alternatives considered:\n${input.diagnosis.alternatives.map((line) => `- ${line}`).join("\n")}`,
+          `Alternatives:\n${input.diagnosis.alternatives.map((line) => `- ${line}`).join("\n")}`,
         ].join("\n")
       : "",
     "",
     "## Constraints",
-    "- Read the target repository's AGENTS.md and canonical documentation rules before changing code.",
-    "- Do not run the project's test suite locally. CircleCI is the only authoritative test environment; read-only checks are fine.",
-    "- Add or update regression tests when the correction changes behaviour or fixes a defect.",
-    "- Do not commit, push, rerun CI, create branches, open pull requests, or start other workflows. The workflow does this.",
-    "- Never weaken, skip or delete tests, bypass required checks or force-push.",
-    "- When the correction changes documented behaviour, contracts, terminology, permissions or capabilities, update the canonical documentation in the same change and report it in documentation.",
-    "- If no code change is justified, return an empty changes list and explain why in notes.",
+    "- Read the target repository's AGENTS.md and documentation rules before changing code.",
+    "- Do not run the project's test suite locally; CircleCI is authoritative. Read-only checks are fine.",
+    "- Add or update regression tests when behaviour changes.",
+    "- Do not commit, push, rerun CI, create branches, open pull requests, or start other workflows.",
+    "- Never weaken or skip tests, bypass checks or force-push.",
+    "- When documented behaviour changes, update the canonical documentation in the same change and set documentation.reviewed=true only after reviewing it.",
+    "- If no code change is justified, return an empty changes list and explain why.",
     "",
-    "Return the structured result: hypothesis, evidence, changes, expectedEffect, skills, documentation, redTest, notes.",
-  ]
-    .filter(Boolean)
-    .join("\n");
+    "Return: hypothesis, evidence, changes, expectedEffect, skills, documentation, redTest, notes.",
+  ].filter(Boolean).join("\n");
 }
 
 function diagnosisBrief(input: {
@@ -1125,8 +1214,7 @@ function diagnosisBrief(input: {
   diff: string;
 }): string {
   return [
-    "You are the independent DIAGNOSIS step of an autonomous PR delivery workflow.",
-    "The correction agent has failed to make observable progress. You are a fresh, read-only session.",
+    "You are the independent DIAGNOSIS step of an autonomous PR delivery workflow. You are a fresh, read-only session.",
     "",
     `Repository: ${input.repository}`,
     `Pull request: #${input.number} in ${input.worktree} at ${input.head} (base ${input.base})`,
@@ -1141,107 +1229,104 @@ function diagnosisBrief(input: {
     "## Attempt history (workflow-verified)",
     input.history || "No previous attempts recorded.",
     "",
-    "## Current diff against the PR base",
+    "## Current PR diff",
     input.diff || "No diff was retrievable.",
     "",
     "## Skill",
     skillLine(input.skill),
     "",
-    "WORK READ-ONLY: do not edit, create or delete files, and do not run commands that change the repository or CI.",
+    "WORK READ-ONLY: do not edit, create or delete files, do not commit, and do not change CI.",
     "",
-    "Reconsider the problem from first principles. Identify which previous hypotheses were weak or untested, look for a different root cause, and give the next correction session an actionable, evidence-backed strategy.",
+    "Reconsider from first principles. Identify weak or untested hypotheses, look for a different root cause, and give the next correction an actionable strategy.",
     "Return: rootCause, weaknesses, alternatives, recommendation, confidence.",
   ].join("\n");
 }
 
-function noteSkillClaims(
-  skills: Array<{ requested: string; resolved: string | null; loading: string; evidence: string }>,
-  resolved: Array<{ requested: string; path: string | null }>,
-): Array<{ requested: string; resolved: string | null; loading: "verified" | "reported" | "unavailable"; evidence: string }> {
-  return skills.map((skill) => {
-    const known = resolved.find((candidate) => candidate.requested === skill.requested);
-    if (!known || !known.path) return { ...skill, resolved: null, loading: "unavailable" as const };
-    // A workflow cannot observe provider skill events; an agent claim is recorded as reported.
-    return {
-      ...skill,
-      resolved: known.path,
-      loading: skill.loading === "unavailable" ? ("unavailable" as const) : ("reported" as const),
-    };
-  });
-}
-
 // ---------------------------------------------------------------------------
-// Store-backed operations.
+// Store operations.
 // ---------------------------------------------------------------------------
 
 function lockStep(payload: any, runId: string, leaseMinutes: number) {
   return Effect.gen(function* () {
-    const entry = store.entry(stateKey(payload.repository, payload.pullRequest), StateSchema);
+    const lockEntry = store.entry(lockKey(payload.repository, payload.pullRequest), LockRecord);
+    const stateEntry = store.entry(stateKey(payload.repository, payload.pullRequest), StateSchema);
     const now = Date.now();
     const at = new Date(now).toISOString();
     const leaseUntil = new Date(now + leaseMinutes * 60_000).toISOString();
-    const result = yield* entry.update((current) => {
-      const previous = Option.getOrUndefined(current);
-      const state = previous ?? {
-        version: 1,
-        repository: payload.repository,
-        number: payload.pullRequest,
-        lock: null,
-        stagnation: 0,
-        episodeDiagnosed: false,
-        lastObservation: null,
-        lastHead: null,
-        worktree: null,
-        gptCooldownUntil: null,
-        runs: 0,
-        updatedAt: at,
-      };
-      if (state.lock && state.lock.runId !== runId && Date.parse(state.lock.leaseUntil) > now) {
-        return state;
-      }
+    const result = yield* lockEntry.update((current) => {
+      const existing = Option.getOrUndefined(current);
+      const decision = existing ? lockDecision(existing, runId, now).decision : "acquired";
+      if (decision === "held" || decision === "expired-manual") return existing;
       return {
-        ...state,
-        lock: {
-          runId,
-          owner: `pr-delivery/${payload.repository}#${payload.pullRequest}`,
-          acquiredAt: state.lock?.runId === runId ? state.lock.acquiredAt : at,
-          heartbeatAt: at,
-          leaseUntil,
-        },
-        runs: state.runs + (state.lock?.runId === runId ? 0 : 1),
-        updatedAt: at,
+        runId,
+        owner: `pr-delivery/${normalizeRepository(payload.repository)}#${payload.pullRequest}`,
+        acquiredAt: existing?.runId === runId ? existing.acquiredAt : at,
+        heartbeatAt: at,
+        leaseUntil,
       };
     });
-    const state = Option.getOrUndefined(result);
-    const acquired = state?.lock?.runId === runId;
+    const lock = Option.getOrUndefined(result);
+    const acquired = lock?.runId === runId;
+    const expired = Boolean(
+      lock && lock.runId !== runId && lockDecision(lock, runId, now).decision === "expired-manual",
+    );
+    if (acquired) {
+      yield* stateEntry.update((current) => {
+        const state = Option.getOrUndefined(current);
+        if (state) return state;
+        return {
+          version: 2,
+          repository: normalizeRepository(payload.repository),
+          number: payload.pullRequest,
+          lock: null,
+          stagnation: 0,
+          episodeDiagnosed: false,
+          lastObservation: null,
+          lastHead: null,
+          lastBase: null,
+          worktree: null,
+          gptCooldownUntil: null,
+          runs: 0,
+          availabilityFailures: [],
+          escalations: [],
+          updatedAt: at,
+        };
+      });
+    }
+    const state = Option.getOrUndefined(yield* stateEntry.get);
     return {
       acquired,
-      holder: state?.lock?.runId ?? "unknown",
-      reason: acquired ? "acquired" : "another run holds a live lease for this pull request",
+      holder: lock?.runId ?? "unknown",
+      expired,
+      reason: acquired
+        ? "acquired"
+        : expired
+          ? "the previous run's lease expired; manual release is required"
+          : "another run holds a live lease for this pull request",
       nowMs: now,
       stagnation: state?.stagnation ?? 0,
       episodeDiagnosed: state?.episodeDiagnosed ?? false,
-      runs: state?.runs ?? 0,
     };
   });
 }
 
 function heartbeatStep(payload: any, runId: string, leaseMinutes: number) {
   return Effect.gen(function* () {
-    const entry = store.entry(stateKey(payload.repository, payload.pullRequest), StateSchema);
+    const lockEntry = store.entry(lockKey(payload.repository, payload.pullRequest), LockRecord);
     const now = Date.now();
     const at = new Date(now).toISOString();
-    const result = yield* entry.update((current) => {
-      const state = Option.getOrUndefined(current);
-      if (!state) return undefined;
-      if (state.lock?.runId !== runId) return state;
+    const result = yield* lockEntry.update((current) => {
+      const lock = Option.getOrUndefined(current);
+      if (!lock) return lock;
+      if (lock.runId !== runId) return lock;
       return {
-        ...state,
-        lock: { ...state.lock, heartbeatAt: at, leaseUntil: new Date(now + leaseMinutes * 60_000).toISOString() },
-        updatedAt: at,
+        ...lock,
+        heartbeatAt: at,
+        leaseUntil: new Date(now + leaseMinutes * 60_000).toISOString(),
       };
     });
-    return { ok: Option.isSome(result) };
+    const lock = Option.getOrUndefined(result);
+    return { owned: lock?.runId === runId, holder: lock?.runId ?? "unknown" };
   });
 }
 
@@ -1252,15 +1337,8 @@ function readHistoryStep(payload: any) {
     );
     const entries = yield* store.entries(attemptsPrefix(payload.repository, payload.pullRequest), AttemptSchema);
     return {
-      stagnation: state?.stagnation ?? 0,
-      episodeDiagnosed: state?.episodeDiagnosed ?? false,
-      lastObservation: state?.lastObservation ?? null,
-      lastHead: state?.lastHead ?? null,
-      worktree: state?.worktree ?? null,
-      gptCooldownUntil: state?.gptCooldownUntil ?? null,
-      attempts: entries
-        .map((entry) => entry.value)
-        .sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
+      state: state ?? null,
+      attempts: entries.map((entry) => entry.value).sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
     };
   });
 }
@@ -1276,62 +1354,41 @@ function writeAttemptStep(payload: any, input: any) {
   });
 }
 
-function recordOutcomeStep(
-  payload: any,
-  input: { attemptId: string; head: string; observation: Observation; classification: Classification; stagnation: number; episodeDiagnosed: boolean },
-) {
+function updateAttemptStep(payload: any, input: {
+  id: string;
+  headAfter: string | null;
+  pushed?: boolean;
+  after?: Observation | null;
+  classification?: Classification | null;
+}) {
   return Effect.gen(function* () {
-    const now = new Date().toISOString();
-    const stateEntry = store.entry(stateKey(payload.repository, payload.pullRequest), StateSchema);
-    const attemptEntry = store.entry(attemptKey(payload.repository, payload.pullRequest, input.attemptId), AttemptSchema);
-    yield* store.transaction(
-      Effect.gen(function* () {
-        yield* attemptEntry.update((current) => {
-          const attempt = Option.getOrUndefined(current);
-          if (!attempt) return undefined;
-          return { ...attempt, headAfter: input.head, after: input.observation, classification: input.classification };
-        });
-        yield* stateEntry.update((current) => {
-          const state = Option.getOrUndefined(current);
-          if (!state) return undefined;
-          return {
-            ...state,
-            stagnation: input.stagnation,
-            episodeDiagnosed: input.episodeDiagnosed,
-            lastObservation: input.observation,
-            lastHead: input.head,
-            updatedAt: now,
-          };
-        });
-      }),
-    );
-    return { ok: true };
-  });
-}
-
-function markPushedStep(payload: any, attemptId: string, head: string) {
-  return Effect.gen(function* () {
-    const entry = store.entry(attemptKey(payload.repository, payload.pullRequest, attemptId), AttemptSchema);
+    const entry = store.entry(attemptKey(payload.repository, payload.pullRequest, input.id), AttemptSchema);
     yield* entry.update((current) => {
       const attempt = Option.getOrUndefined(current);
       if (!attempt) return undefined;
-      return { ...attempt, pushed: true, headAfter: head };
+      return {
+        ...attempt,
+        ...(input.headAfter !== null ? { headAfter: input.headAfter } : {}),
+        ...(input.pushed !== undefined ? { pushed: input.pushed } : {}),
+        ...(input.after !== undefined ? { after: input.after } : {}),
+        ...(input.classification !== undefined ? { classification: input.classification } : {}),
+      };
     });
     return { ok: true };
   });
 }
 
-function recordStateStep(
-  payload: any,
-  input: {
-    stagnation: number;
-    episodeDiagnosed: boolean;
-    observation?: Observation | null;
-    head?: string | null;
-    worktree?: { path: string; mainPath: string; created: boolean; projectRegistered: boolean } | null;
-    gptCooldownUntil?: string | null;
-  },
-) {
+function recordStateStep(payload: any, input: {
+  stagnation: number;
+  episodeDiagnosed: boolean;
+  observation?: Observation | null;
+  head?: string | null;
+  base?: string | null;
+  worktree?: { path: string; mainPath: string; created: boolean; projectRegistered: boolean } | null;
+  gptCooldownUntil?: string | null;
+  availabilityFailure?: { role: string; model: string; reason: string; at: string } | null;
+  escalation?: { round: number; kind: string; available: boolean; detail: string } | null;
+}) {
   return Effect.gen(function* () {
     const now = new Date().toISOString();
     const entry = store.entry(stateKey(payload.repository, payload.pullRequest), StateSchema);
@@ -1344,8 +1401,13 @@ function recordStateStep(
         episodeDiagnosed: input.episodeDiagnosed,
         ...(input.observation !== undefined ? { lastObservation: input.observation } : {}),
         ...(input.head !== undefined ? { lastHead: input.head } : {}),
+        ...(input.base !== undefined ? { lastBase: input.base } : {}),
         ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
         ...(input.gptCooldownUntil !== undefined ? { gptCooldownUntil: input.gptCooldownUntil } : {}),
+        ...(input.availabilityFailure
+          ? { availabilityFailures: [...state.availabilityFailures, input.availabilityFailure].slice(-20) }
+          : {}),
+        ...(input.escalation ? { escalations: [...state.escalations, input.escalation].slice(-50) } : {}),
         updatedAt: now,
       };
     });
@@ -1353,253 +1415,291 @@ function recordStateStep(
   });
 }
 
-// ---------------------------------------------------------------------------
-// Git, eligibility, cleanup.
-// ---------------------------------------------------------------------------
-
-function commitAndPush(input: {
-  worktree: string;
-  mainPath: string;
-  branch: string;
-  headBefore: string;
-  marker: string;
-  message: string;
-}): { ok: boolean; pushed: boolean; head: string; reason: string } {
-  const log = exec("git", ["-C", input.worktree, "log", "-1", "--format=%B"]);
-  const alreadyCommitted = log.ok && log.stdout.includes(input.marker);
-  let localHead = exec("git", ["-C", input.worktree, "rev-parse", "HEAD"]).stdout;
-
-  if (!alreadyCommitted) {
-    const status = exec("git", ["-C", input.worktree, "status", "--porcelain"]);
-    if (!status.ok) return { ok: false, pushed: false, head: "", reason: status.stderr };
-    if (!status.stdout) return { ok: false, pushed: false, head: localHead, reason: "no changes to commit" };
-    const add = exec("git", ["-C", input.worktree, "add", "-A"]);
-    if (!add.ok) return { ok: false, pushed: false, head: "", reason: add.stderr };
-    const commit = exec("git", [
-      "-C",
-      input.worktree,
-      "-c",
-      "user.name=t3-pr-delivery",
-      "-c",
-      "user.email=t3-pr-delivery@users.noreply.github.com",
-      "commit",
-      "-m",
-      input.message,
-      "-m",
-      input.marker,
-    ]);
-    if (!commit.ok) return { ok: false, pushed: false, head: "", reason: commit.stderr };
-    localHead = exec("git", ["-C", input.worktree, "rev-parse", "HEAD"]).stdout;
-  }
-
-  const fetch = exec("git", ["-C", input.mainPath, "fetch", "origin", input.branch]);
-  if (!fetch.ok) return { ok: false, pushed: false, head: localHead, reason: fetch.stderr };
-  const remote = exec("git", ["-C", input.mainPath, "rev-parse", `origin/${input.branch}`]);
-  if (!remote.ok) return { ok: false, pushed: false, head: localHead, reason: remote.stderr };
-  if (remote.stdout !== input.headBefore && remote.stdout !== localHead) {
-    return {
-      ok: false,
-      pushed: false,
-      head: localHead,
-      reason: `remote branch advanced to ${remote.stdout.slice(0, 10)}; refusing to overwrite it`,
-    };
-  }
-  if (remote.stdout !== localHead) {
-    const push = exec("git", ["-C", input.worktree, "push", "origin", `HEAD:refs/heads/${input.branch}`]);
-    if (!push.ok) return { ok: false, pushed: false, head: localHead, reason: push.stderr };
-  }
-  const verify = exec("git", ["-C", input.mainPath, "ls-remote", "origin", `refs/heads/${input.branch}`]);
-  const remoteHead = verify.stdout.split(/\s+/)[0] ?? "";
-  if (remoteHead !== localHead) {
-    return { ok: false, pushed: false, head: localHead, reason: "remote head does not match the pushed commit" };
-  }
-  return { ok: true, pushed: remote.stdout !== localHead, head: localHead, reason: "pushed" };
+function recordOutcomeStep(payload: any, input: {
+  attemptId: string;
+  head: string;
+  observation: Observation;
+  classification: Classification;
+  stagnation: number;
+  episodeDiagnosed: boolean;
+}) {
+  return Effect.gen(function* () {
+    yield* store.transaction(
+      Effect.gen(function* () {
+        yield* updateAttemptStep(payload, {
+          id: input.attemptId,
+          headAfter: input.head,
+          after: input.observation,
+          classification: input.classification,
+        });
+        yield* recordStateStep(payload, {
+          stagnation: input.stagnation,
+          episodeDiagnosed: input.episodeDiagnosed,
+          observation: input.observation,
+          head: input.head,
+        });
+      }),
+    );
+    return { ok: true };
+  });
 }
 
-function evaluateEligibility(input: {
+// ---------------------------------------------------------------------------
+// Merge, issues, cleanup (all inside steps).
+// ---------------------------------------------------------------------------
+
+async function authorizationOf(repository: string, number: number): Promise<{
+  approver: string | null;
+}> {
+  const result = await gh(["api", `repos/${repository}/pulls/${number}/reviews?per_page=100`]);
+  if (!result.ok) return { approver: null };
+  try {
+    const reviews = JSON.parse(result.stdout) as Array<{ state: string; commit_id?: string | null; submitted_at: string }>;
+    const approvals = reviews
+      .filter((review) => review.state === "APPROVED" && review.commit_id)
+      .sort((a, b) => a.submitted_at.localeCompare(b.submitted_at));
+    return { approver: approvals.at(-1)?.commit_id ?? null };
+  } catch {
+    return { approver: null };
+  }
+}
+
+async function eligibilityFacts(input: {
   repository: string;
   number: number;
-  base: string;
   expectedHead: string;
   observation: Observation;
   changedFiles: string[];
   documentationRequired: boolean;
-  issues: Array<{ url: string; completes: boolean }>;
-}): any {
-  const read = readPullRequest(input.repository, input.number);
+  documentationAccepted: boolean;
+  closingRefsRequired: boolean;
+  closingRefsPresent: boolean;
+  protectionPolicy: "enforced" | "none" | undefined;
+  reviewsPolicy: boolean | undefined;
+  signal: AbortSignal;
+}): Promise<any> {
+  const read = await readPr(input.repository, input.number);
   if (!read.ok) {
     return {
       blockers: [`pr-read-failed: ${read.error}`],
-      head: input.expectedHead,
-      base: input.base,
-      mergeable: "UNKNOWN",
-      mergeStateStatus: "UNKNOWN",
-      reviewDecision: "",
-      isDraft: true,
-      url: prUrl(input.repository, input.number),
-      mergeCommit: null,
-      state: "UNKNOWN",
-      documentationRequired: input.documentationRequired,
-      changedFiles: input.changedFiles,
-      closingRefsPresent: false,
-      body: "",
-      closingRefs: [],
+      state: "UNKNOWN", head: input.expectedHead, base: "", mergeable: "UNKNOWN",
+      mergeStateStatus: "UNKNOWN", reviewDecision: "", isDraft: true, mergeCommit: null,
+      changedFiles: input.changedFiles, documentationRequired: input.documentationRequired,
+      documentationAccepted: input.documentationAccepted, closingRefsPresent: false, body: "",
+      authority: emptyAuthority(), requirements: { protection: "unknown", reviewsRequired: "unknown" },
+      ciState: "unknown", ciApiOk: false, approvalCommit: null,
     };
   }
   const pr = read.pr;
-  const checks = listChecks(input.repository, pr.headRefOid, pr.baseRefName);
-  const reviews = reviewsRequired(input.repository, pr.baseRefName);
-  const approval = reviews ? latestApprovalCommit(input.repository, input.number) : null;
-  const needed = input.issues.filter((issue) => issue.completes);
-  const closingNumbers = new Set((pr.closingIssuesReferences ?? []).map((issue) => issue.number));
-  const closingRefsPresent =
-    needed.length === 0 ||
-    needed.every((issue) => {
-      const number = Number(issue.url.match(/\/issues\/(\d+)/)?.[1] ?? "0");
-      return (
-        closingNumbers.has(number) ||
-        new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#${number}\\b`, "i").test(pr.body)
-      );
-    });
-
+  const facts = await inspectCi({
+    repository: input.repository,
+    sha: pr.headRefOid,
+    base: pr.baseRefName,
+    required: input.observation.authority.expected.length > 0 ? input.observation.authority.expected : [],
+    protectionPolicy: input.protectionPolicy,
+    reviewsPolicy: input.reviewsPolicy,
+    signal: input.signal,
+  });
+  const approval = await authorizationOf(input.repository, input.number);
   const blockers = mergeBlockers({
+    state: pr.state,
     expectedHead: input.expectedHead,
     head: pr.headRefOid,
     validatedHead: input.observation.head,
-    ciState: input.observation.state,
-    checks: checks.checks,
+    ciState: deriveState(facts),
+    ciApiOk: facts.ok,
+    authority: facts.authority,
+    protection: facts.requirements.protection,
+    reviewsRequired: facts.requirements.reviewsRequired,
+    reviewDecision: pr.reviewDecision ?? "",
+    approvalCommit: approval.approver,
     isDraft: pr.isDraft,
     mergeable: pr.mergeable,
     mergeStateStatus: pr.mergeStateStatus,
-    reviewDecision: pr.reviewDecision ?? "",
-    reviewsRequired: reviews,
-    approvalCommit: approval,
     documentationRequired: input.documentationRequired,
-    documentationSatisfied: documentationSatisfied(input.documentationRequired, input.changedFiles),
-    closingRefsRequired: needed.length > 0,
-    closingRefsPresent,
+    documentationAccepted: input.documentationAccepted,
+    closingRefsRequired: input.closingRefsRequired,
+    closingRefsPresent: input.closingRefsPresent,
   });
   return {
     blockers,
+    state: pr.state,
     head: pr.headRefOid,
     base: pr.baseRefName,
     mergeable: pr.mergeable,
     mergeStateStatus: pr.mergeStateStatus,
     reviewDecision: pr.reviewDecision ?? "",
     isDraft: pr.isDraft,
-    url: pr.url,
     mergeCommit: pr.mergeCommit?.oid ?? null,
-    state: pr.state,
-    documentationRequired: input.documentationRequired,
     changedFiles: input.changedFiles,
-    closingRefsPresent,
+    documentationRequired: input.documentationRequired,
+    documentationAccepted: input.documentationAccepted,
+    closingRefsPresent: input.closingRefsPresent,
     body: pr.body ?? "",
-    closingRefs: pr.closingIssuesReferences ?? [],
+    authority: facts.authority,
+    requirements: facts.requirements,
+    ciState: deriveState(facts),
+    ciApiOk: facts.ok,
+    approvalCommit: approval.approver,
   };
 }
 
-function finalizeIssues(input: {
+async function reconcileIssues(input: {
   repository: string;
   number: number;
-  issues: Array<{ url: string; completes: boolean }>;
   mergeSha: string;
+  issues: Array<{ url: string; completes: boolean }>;
   comment: boolean;
   summary: string;
-}) {
-  const results: Array<{ url: string; expectedClose: boolean; state: string; closed: boolean }> = [];
+}): Promise<Array<{ url: string; expectedClose: boolean; state: string; closed: boolean; commented: boolean; commentError: string | null }>> {
+  const results = [];
   for (const issue of input.issues) {
-    const view = gh(["issue", "view", issue.url, "--json", "state"]);
-    const state = view.ok ? (parseJson<{ state: string }>(view.stdout)?.state ?? "UNKNOWN") : "UNKNOWN";
-    results.push({ url: issue.url, expectedClose: issue.completes, state, closed: state === "CLOSED" });
-    if (!input.comment) continue;
-    const commentsResult = gh(["issue", "view", issue.url, "--json", "comments"]);
-    const comments = commentsResult.ok
-      ? (parseJson<{ comments?: Array<{ body: string }> }>(commentsResult.stdout)?.comments ?? [])
-      : [];
-    const marker = `<!-- pr-delivery:${input.repository}#${input.number}:${input.mergeSha} -->`;
-    if (comments.some((comment) => comment.body.includes(marker))) continue;
-    gh(["issue", "comment", issue.url, "--body", [marker, input.summary].join("\n\n")]);
+    const view = await gh(["issue", "view", issue.url, "--json", "state"]);
+    const state = view.ok ? jsonOf<{ state: string }>(view.stdout)?.state ?? "UNKNOWN" : "UNKNOWN";
+    let commented = false;
+    let commentError: string | null = null;
+    if (input.comment) {
+      const commentsResult = await gh(["issue", "view", issue.url, "--json", "comments"]);
+      if (!commentsResult.ok) {
+        commentError = "could not inspect existing comments; refusing to duplicate";
+      } else {
+        const comments = jsonOf<{ comments?: Array<{ body: string }> }>(commentsResult.stdout)?.comments ?? [];
+        const marker = `<!-- pr-delivery:${normalizeRepository(input.repository)}#${input.number}:${input.mergeSha}:${sha256(issue.url).slice(0, 12)} -->`;
+        if (comments.some((comment) => comment.body.includes(marker))) {
+          commented = true;
+        } else {
+          const post = await gh(["issue", "comment", issue.url, "--body", [marker, input.summary].join("\n\n")]);
+          commented = post.ok;
+          if (!post.ok) commentError = post.stderr || "comment failed";
+        }
+      }
+    }
+    results.push({
+      url: issue.url,
+      expectedClose: issue.completes,
+      state,
+      closed: state === "CLOSED",
+      commented,
+      commentError,
+    });
   }
   return results;
 }
 
-function cleanupResources(input: {
-  worktree: WorktreeInfo;
+async function cleanupWorktree(input: {
+  worktree: { path: string; mainPath: string; created: boolean; projectRegistered: boolean };
   branch: string;
-  head: string;
+  deliveredHead: string;
   mergeSha: string;
+  merged: boolean;
   authorized: boolean;
-  deleteRemoteBranch: boolean;
-  requireAncestry: boolean;
-}) {
+  removeAdopted: boolean;
+  signal: AbortSignal;
+}): Promise<any> {
   const reasons: string[] = [];
-  const result = {
-    worktree: input.worktree.path,
-    removed: false,
-    branchDeleted: false,
-    remoteBranchDeleted: false,
-    reasons,
-  };
   if (!input.worktree.path) {
-    reasons.push("no worktree path was recorded");
-    return result;
+    return {
+      worktree: "",
+      removed: false,
+      branchDeleted: false,
+      remoteBranchDeleted: false,
+      removedProject: false,
+      reasons: ["no-worktree"],
+    };
   }
-  if (!input.authorized) {
-    reasons.push("worktree removal was not authorized");
-    return result;
+  if (!input.merged) reasons.push("pr-not-merged");
+  if (!input.worktree.created && !input.removeAdopted) reasons.push("caller-owned-worktree-preserved");
+  if (!input.authorized) reasons.push("cleanup-not-authorized");
+  if (input.worktree.path && !existsSync(input.worktree.path) && input.merged && input.mergeSha) {
+    return {
+      worktree: input.worktree.path,
+      removed: true,
+      branchDeleted: false,
+      remoteBranchDeleted: false,
+      removedProject: false,
+      reasons: ["worktree was already absent; cleanup reconciled"],
+    };
   }
-  const status = exec("git", ["-C", input.worktree.path, "status", "--porcelain"]);
-  if (!status.ok || status.stdout) {
-    reasons.push("worktree has uncommitted or unreadable state; kept");
-    return result;
+
+  let facts = null;
+  let remoteHead: string | null = null;
+  if (input.worktree.path) {
+    facts = await inspectWorktree(input.worktree.path, input.worktree.mainPath);
+    reasons.push(...facts.reasons);
+    if (facts.head !== input.deliveredHead) reasons.push("worktree-head-changed");
+    const remote = await git(input.worktree.mainPath, ["ls-remote", "origin", `refs/heads/${input.branch}`]);
+    if (!remote.ok) reasons.push("could-not-read-remote-branch");
+    else remoteHead = remote.stdout.split(/\s+/)[0] || null;
+    if (remoteHead !== null && remoteHead !== input.deliveredHead) reasons.push("remote-branch-advanced");
   }
-  const fetch = exec("git", ["-C", input.worktree.mainPath, "fetch", "origin"]);
-  if (!fetch.ok) {
-    reasons.push(`could not refresh origin; kept (${fetch.stderr})`);
-    return result;
+
+  const blockers = cleanupBlockers({
+    prMerged: input.merged,
+    prMergeShaMatches: Boolean(input.mergeSha),
+    worktreeOwned: input.worktree.created || input.removeAdopted,
+    worktreeClean: facts ? facts.clean : false,
+    worktreeHead: facts ? facts.head : "",
+    deliveredHead: input.deliveredHead,
+    remoteHead,
+    branchDeletionAuthorized: false,
+  });
+  const allReasons = [...new Set([...reasons, ...blockers])];
+  if (allReasons.length > 0) {
+    return {
+      worktree: input.worktree.path,
+      removed: false,
+      branchDeleted: false,
+      remoteBranchDeleted: false,
+      removedProject: false,
+      reasons: allReasons,
+    };
   }
-  const integrated = exec("git", ["-C", input.worktree.mainPath, "merge-base", "--is-ancestor", input.head, input.mergeSha]);
-  if (input.requireAncestry && !integrated.ok) {
-    reasons.push("PR head is not an ancestor of the merge commit; kept");
-    return result;
-  }
-  const remote = exec("git", ["-C", input.worktree.mainPath, "ls-remote", "origin", `refs/heads/${input.branch}`]);
-  const remoteHead = remote.stdout.split(/\s+/)[0] ?? "";
-  if (remote.ok && remoteHead && remoteHead !== input.head) {
-    reasons.push("remote branch advanced after delivery; kept");
-    return result;
-  }
-  const remove = exec("git", ["-C", input.worktree.mainPath, "worktree", "remove", input.worktree.path]);
+
+  const branch = facts?.branch && facts.branch !== "HEAD" ? facts.branch : input.branch;
+  const remove = await git(input.worktree.mainPath, ["worktree", "remove", input.worktree.path]);
   if (!remove.ok) {
-    reasons.push(`worktree removal refused: ${remove.stderr}`);
-    return result;
+    return {
+      worktree: input.worktree.path,
+      removed: false,
+      branchDeleted: false,
+      remoteBranchDeleted: false,
+      removedProject: false,
+      reasons: [remove.stderr],
+    };
   }
-  result.removed = true;
-  const branchDelete = exec("git", ["-C", input.worktree.mainPath, "branch", "-d", input.branch]);
-  result.branchDeleted = branchDelete.ok;
-  if (!branchDelete.ok) reasons.push(`local branch kept: ${branchDelete.stderr}`);
-  if (input.deleteRemoteBranch && remoteHead === input.head) {
-    const del = exec("git", ["-C", input.worktree.mainPath, "push", "origin", "--delete", input.branch]);
-    result.remoteBranchDeleted = del.ok;
-    if (!del.ok) reasons.push(`remote branch kept: ${del.stderr}`);
-  }
-  return result;
+  const deleted = branch ? await git(input.worktree.mainPath, ["branch", "-d", branch]) : { ok: false };
+  return {
+    worktree: input.worktree.path,
+    removed: true,
+    branchDeleted: Boolean(deleted.ok),
+    remoteBranchDeleted: false,
+    removedProject: false,
+    reasons: deleted.ok ? [] : ["local branch kept; it is not merged into the main checkout"],
+  };
 }
+
 
 // ---------------------------------------------------------------------------
 // Workflow.
 // ---------------------------------------------------------------------------
 
-export default workflow(
+const workflowV2 = workflow(
   "pr-delivery",
   {
-    version: 1,
+    version: 2,
     payload: Payload,
     returns: ResultSchema,
     onEnd: (payload: any, end: { id: string }) =>
       Effect.gen(function* () {
-        const entry = store.entry(stateKey(payload.repository, payload.pullRequest), StateSchema);
-        yield* entry.update((current) => {
+        const lockEntry = store.entry(lockKey(payload.repository, payload.pullRequest), LockRecord);
+        yield* lockEntry.update((current) => {
+          const lock = Option.getOrUndefined(current);
+          if (!lock || lock.runId !== end.id) return lock;
+          return undefined;
+        });
+        // Clear the legacy in-state lock left by earlier v2 runs.
+        const stateEntry = store.entry(stateKey(payload.repository, payload.pullRequest), StateSchema);
+        yield* stateEntry.update((current) => {
           const state = Option.getOrUndefined(current);
           if (!state || state.lock?.runId !== end.id) return state;
           return { ...state, lock: null, updatedAt: new Date().toISOString() };
@@ -1612,10 +1712,10 @@ export default workflow(
     yield* tags(["pr-delivery"]);
     yield* subject(prUrl(payload.repository, payload.pullRequest));
 
-    const lock = yield* step("lock", { returns: LockSchema }, lockStep(payload, run.id, plan.leaseMinutes));
+    const lock = yield* step("lock", { returns: LockResultSchema }, lockStep(payload, run.id, plan.leaseMinutes));
     if (!lock.acquired) {
       return makeResult(payload, "blocked", {
-        blockers: [`another-run-holds-pr:${lock.holder}`],
+        blockers: [lock.expired ? "lock-expired-manual-release" : `lock-held-by:${lock.holder}`],
         stagnation: lock.stagnation,
       });
     }
@@ -1623,265 +1723,336 @@ export default workflow(
 
     const prRead = yield* step("pr-0", {
       returns: Schema.Struct({ ok: Schema.Boolean, error: Schema.optional(Schema.String), pr: Schema.optional(PrSchema) }),
-    }, Effect.sync(() => readPullRequest(payload.repository, payload.pullRequest)));
+    }, io(() => readPr(payload.repository, payload.pullRequest)));
     if (!prRead.ok || !prRead.pr) {
       return makeResult(payload, "blocked", { blockers: [`pr-unreadable: ${prRead.error ?? "unknown"}`] });
     }
     const initialPr = prRead.pr;
-    if (initialPr.state === "CLOSED") {
-      return makeResult(payload, "blocked", {
-        blockers: ["pull-request-closed"],
-        head: initialPr.headRefOid,
-        baseBranch: initialPr.baseRefName,
-      });
-    }
     if (initialPr.isCrossRepository && initialPr.state === "OPEN") {
-      return makeResult(payload, "blocked", {
-        blockers: ["fork-pull-request-unsupported"],
-        head: initialPr.headRefOid,
-        baseBranch: initialPr.baseRefName,
-      });
+      return makeResult(payload, "blocked", { blockers: ["fork-pull-request-unsupported"] });
+    }
+    if (initialPr.state === "CLOSED") {
+      return makeResult(payload, "blocked", { blockers: ["pull-request-closed"] });
+    }
+    if (initialPr.state === "MERGED" && !initialPr.mergeCommit?.oid) {
+      return makeResult(payload, "blocked", { blockers: ["merged-without-merge-commit"] });
     }
 
     const issues = payload.issues ?? [];
-    yield* step("issues-0", {
-      returns: Schema.Array(Schema.Struct({ url: Schema.String, expectedClose: Schema.Boolean, state: Schema.String })),
-    }, Effect.sync(() =>
-      issues.map((issue: any) => {
-        const view = gh(["issue", "view", issue.url, "--json", "state"]);
-        return {
-          url: issue.url,
-          expectedClose: issue.completes,
-          state: view.ok ? (parseJson<{ state: string }>(view.stdout)?.state ?? "UNKNOWN") : "UNKNOWN",
-        };
+    const history = yield* step("history-0", {
+      returns: Schema.Struct({
+        state: Schema.NullOr(StateSchema),
+        attempts: Schema.Array(AttemptSchema),
       }),
-    ));
+    }, readHistoryStep(payload));
 
-    const history = yield* step("history-0", { returns: HistorySchema }, readHistoryStep(payload));
-    const priorWorktree = history.worktree && existsSync(history.worktree.path) ? history.worktree : null;
+    const priorWorktree = history.state?.worktree ?? null;
+    const requestedPath = payload.worktree ?? priorWorktree?.path;
+    const worktreeResult = yield* step("worktree-0", {
+      returns: WorktreeFactsSchema,
+    }, io(async (signal) => {
+      if (initialPr.state === "MERGED") {
+        return {
+          ok: true,
+          path: requestedPath ?? "",
+          mainPath: priorWorktree?.mainPath ?? payload.project,
+          belongsToRepository: Boolean(requestedPath),
+          created: priorWorktree?.created ?? false,
+          registered: priorWorktree?.projectRegistered ?? false,
+          head: initialPr.headRefOid,
+          branch: initialPr.headRefName,
+          clean: true,
+          reasons: [],
+        };
+      }
+      const mainPath = await mainWorktree(payload.project);
+      await git(mainPath, ["fetch", "origin", initialPr.baseRefName]);
+      if (!payload.worktree && priorWorktree && !priorWorktree.created && !existsSync(priorWorktree.path)) {
+        return {
+          ok: false,
+          path: priorWorktree.path,
+          mainPath,
+          belongsToRepository: false,
+          created: false,
+          registered: false,
+          head: initialPr.headRefOid,
+          branch: initialPr.headRefName,
+          clean: false,
+          reasons: ["the caller-owned worktree is missing; provide payload.worktree explicitly"],
+        };
+      }
+      const target = requestedPath ?? join(dirname(mainPath), `${basename(mainPath)}-pr-${payload.pullRequest}`);
+      if (!requestedPath && existsSync(target)) {
+        return {
+          ok: false,
+          path: target,
+          mainPath,
+          belongsToRepository: false,
+          created: false,
+          registered: false,
+          head: initialPr.headRefOid,
+          branch: initialPr.headRefName,
+          clean: false,
+          reasons: [`worktree path already exists; pass it as payload.worktree to adopt it`],
+        };
+      }
 
-    const worktreeResult: WorktreeInfo =
-      initialPr.state === "MERGED"
-        ? {
-            ok: true,
-            path: payload.worktree ?? priorWorktree?.path ?? "",
-            mainPath: priorWorktree?.mainPath ?? payload.project,
-            created: priorWorktree?.created ?? false,
-            registered: priorWorktree?.projectRegistered ?? false,
-            head: initialPr.headRefOid,
-            branch: initialPr.headRefName,
-            reasons: [],
-            notes: [],
-          }
-        : yield* step("worktree-0", { returns: WorktreeSchema }, Effect.sync(() =>
-            prepareWorktree({
-              project: payload.project,
-              repository: payload.repository,
-              number: payload.pullRequest,
-              requested: payload.worktree ?? priorWorktree?.path,
-              wantedHead: initialPr.headRefOid,
-              wantedBranch: initialPr.headRefName,
-              wantedBase: initialPr.baseRefName,
-            }),
-          ));
-
-    if (!worktreeResult.ok) {
-      return makeResult(payload, "blocked", {
-        blockers: worktreeResult.reasons,
+      if (existsSync(target)) {
+        const facts = await inspectWorktree(target, payload.project);
+        return {
+          ...facts,
+          created: priorWorktree?.created ?? false,
+          registered: priorWorktree?.projectRegistered ?? false,
+          reasons: [
+            ...facts.reasons,
+            ...(facts.head !== initialPr.headRefOid ? ["worktree is not at the PR head"] : []),
+          ],
+          ok: facts.ok && facts.head === initialPr.headRefOid,
+        };
+      }
+      const created = await createWorktree({
+        mainPath,
+        path: target,
         head: initialPr.headRefOid,
-        baseBranch: initialPr.baseRefName,
-        historyCount: history.attempts.length,
+        branch: initialPr.headRefName,
+        number: payload.pullRequest,
       });
+      if (!created.ok) return {
+        ok: false, path: target, mainPath, belongsToRepository: false,
+        created: false, registered: false, head: "", branch: "", clean: false,
+        reasons: [created.detail],
+      };
+      const facts = await inspectWorktree(target, payload.project);
+      return {
+        ...facts,
+        created: true,
+        registered: false,
+        reasons: [...facts.reasons, ...(facts.head !== initialPr.headRefOid ? ["worktree is not at the PR head"] : [])],
+        ok: facts.ok && facts.head === initialPr.headRefOid,
+      };
+    }));
+    if (!worktreeResult.ok) {
+      return makeResult(payload, "blocked", { blockers: worktreeResult.reasons });
     }
-
-    const skills = yield* step("skills-0", { returns: SkillsSchema }, Effect.sync(() => ({
-      diagnosingBugs: resolveSkill("diagnosing-bugs", worktreeResult.path || payload.project),
-      tdd: resolveSkill("tdd", worktreeResult.path || payload.project),
-    })));
 
     const registration = worktreeResult.path
-      ? yield* step("register-project", { returns: RegistrationSchema }, Effect.tryPromise({
-          try: () => registerProject(worktreeResult.path, `${payload.repository} PR ${payload.pullRequest}`),
-          catch: (error: unknown) => ({ registered: false, detail: String(error) }),
-        }))
-      : { registered: false, detail: "no worktree to register" };
-    worktreeResult.registered = registration.registered;
+      ? yield* step("register-project", { returns: RegistrationSchema }, io(() =>
+          registerProject(worktreeResult.path, `${payload.repository} PR ${payload.pullRequest}`),
+        ))
+      : { registered: false, detail: "no worktree" };
+    const worktree = {
+      path: worktreeResult.path,
+      mainPath: worktreeResult.mainPath,
+      created: worktreeResult.created,
+      projectRegistered: registration.registered,
+    };
+    yield* step("remember-worktree", { returns: OkSchema }, recordStateStep(payload, {
+      stagnation: history.state?.stagnation ?? 0,
+      episodeDiagnosed: history.state?.episodeDiagnosed ?? false,
+      worktree,
+    }));
 
-    if (worktreeResult.path) {
-      yield* step("remember-worktree", { returns: OkSchema }, recordStateStep(payload, {
-        stagnation: history.stagnation,
-        episodeDiagnosed: history.episodeDiagnosed,
-        worktree: {
-          path: worktreeResult.path,
-          mainPath: worktreeResult.mainPath,
-          created: worktreeResult.created,
-          projectRegistered: registration.registered,
-        },
-      }));
-    }
-
+    const skills = yield* step("skills-0", {
+      returns: Schema.Struct({
+        diagnosingBugs: Schema.Struct({ requested: Schema.String, path: Schema.NullOr(Schema.String) }),
+        tdd: Schema.Struct({ requested: Schema.String, path: Schema.NullOr(Schema.String) }),
+      }),
+    }, Effect.sync(() => ({
+      diagnosingBugs: resolveSkill("diagnosing-bugs", worktree.path || payload.project),
+      tdd: resolveSkill("tdd", worktree.path || payload.project),
+    })));
     yield* step("circleci-config", {
       returns: Schema.Struct({ exists: Schema.Boolean, jobs: Schema.Array(Schema.String), excerpt: Schema.String }),
-    }, Effect.sync(() => readCircleCiConfig(worktreeResult.path)));
+    }, io(() => circleCiConfig(worktree.path)));
 
-    let currentPr = initialPr;
-    let stagnation = history.stagnation;
-    let episodeDiagnosed = history.episodeDiagnosed;
-    let lastObservation: Observation | null = history.lastObservation;
-    let currentHead = currentPr.headRefOid;
-    let base = currentPr.baseRefName;
-    const openAttempt = [...history.attempts]
-      .reverse()
-      .find((attempt) => attempt.pushed && attempt.after === null && attempt.headAfter === currentHead);
+    let stagnation = history.state?.stagnation ?? 0;
+    let episodeDiagnosed = history.state?.episodeDiagnosed ?? false;
+    let currentHead = initialPr.headRefOid;
+    let base = initialPr.baseRefName;
+    let cooldownUntil = history.state?.gptCooldownUntil ?? null;
+    const openAttempt = [...history.attempts].reverse().find(
+      (attempt) => attempt.pushed && attempt.after === null && attempt.headAfter === currentHead,
+    );
+    let lastObserved: Observation | null =
+      openAttempt?.before ??
+      (history.state?.lastObservation?.head === currentHead ? history.state.lastObservation : null);
     let round = openAttempt ? openAttempt.round + 1 : 0;
     let poll = 0;
     let awaitingResult = Boolean(openAttempt);
     let awaitingAttemptId: string | null = openAttempt?.id ?? null;
     let awaitingRound = openAttempt?.round ?? 0;
-    let inconclusiveCount = 0;
-    let infraRetries = 0;
     let corrections = 0;
+    let infraRetries = 0;
+    let inconclusive = 0;
     let ciDeadline = 0;
     let pendingDiagnosis: { rootCause: string; recommendation: string[]; alternatives: string[] } | null = null;
-    let reconsider = history.stagnation >= plan.stagnationThreshold;
-    let lastObserved: Observation | null = openAttempt?.before ?? lastObservation;
-    let finalObservation: Observation | null =
-      lastObserved && lastObserved.head === currentHead ? lastObserved : null;
-    let cooldownUntil: string | null = history.gptCooldownUntil;
+    let reconsider = stagnation >= plan.stagnationThreshold;
     let documentationRequired = false;
+    let documentationAccepted = true;
     let allChangedFiles: string[] = [];
+    let finalObservation: Observation | null = lastObserved?.head === currentHead ? lastObserved : null;
 
     const progressHistory: Array<{ round: number; classification: string; before: string[]; after: string[] }> = [];
     const escalations: Array<{ round: number; kind: string; available: boolean; detail: string }> = [];
     const availabilityFailures: Array<{ role: string; model: string; reason: string }> = [];
     const allChanges: string[] = [];
     const currentAttempts: any[] = [];
-    const skillsSeen: Array<{ requested: string; resolved: string | null; loading: string; evidence: string }> = [];
+    const skillsSeen: any[] = [];
     for (const skill of [skills.diagnosingBugs, skills.tdd]) {
-      if (!skill.path) {
-        skillsSeen.push({
-          requested: skill.requested,
-          resolved: null,
-          loading: "unavailable",
-          evidence: "SKILL.md was not found in the project or user skill folders",
-        });
-      }
+      if (!skill.path) skillsSeen.push({ requested: skill.requested, resolved: null, loading: "unavailable", evidence: "SKILL.md not found" });
     }
-    const modelsUsed = [
+    const models = [
       { role: "correction", instanceId: payload.models.correction.instanceId, model: payload.models.correction.model, used: false },
       ...(payload.models.diagnosis
         ? [{ role: "diagnosis", instanceId: payload.models.diagnosis.instanceId, model: payload.models.diagnosis.model, used: false }]
         : []),
     ];
 
-    const finish = (status: "merged" | "ready" | "blocked" | "budget-exhausted", overrides: Record<string, unknown>) =>
+    const preMerge = () => ({
+      state: finalObservation?.state ?? "unknown",
+      evidence: finalObservation?.evidence ?? "missing",
+      head: finalObservation?.head ?? "",
+      apiOk: finalObservation?.apiOk ?? false,
+      authority: finalObservation?.authority ?? emptyAuthority(),
+      checks: finalObservation?.checks ?? [],
+    });
+
+    const finish = (status: ResultSchemaValue, overrides: Record<string, unknown>) =>
       makeResult(payload, status, {
         head: currentHead,
         baseBranch: base,
         stagnation,
         corrections,
         progressHistory,
-        models: modelsUsed,
+        models,
         skills: skillsSeen,
         escalations,
         availabilityFailures,
         changes: [...new Set(allChanges)],
         historyCount: history.attempts.length + round,
-        worktreePath: worktreeResult.path || null,
+        worktreePath: worktree.path || null,
+        preMergeCi: preMerge(),
         ...overrides,
       });
 
-    const blocked = (blockers: string[], status: "blocked" | "budget-exhausted" = "blocked", extra: Record<string, unknown> = {}) => {
-      const preMerge = finalObservation
-        ? {
-            state: finalObservation.state,
-            evidence: finalObservation.evidence,
-            head: finalObservation.head,
-            checks: finalObservation.checks,
-          }
-        : undefined;
-      return finish(status, { blockers, ...(preMerge ? { preMergeCi: preMerge } : {}), ...extra });
+    const blocked = (blockers: string[], status: ResultSchemaValue = "blocked", extra: Record<string, unknown> = {}) =>
+      finish(status, { blockers, delivery: status === "budget-exhausted" ? "budget-exhausted" : "blocked", ...extra });
+
+    const owned = (label: string) =>
+      step(`owner-${label}`, {
+        returns: Schema.Struct({ owned: Schema.Boolean, holder: Schema.String }),
+      }, heartbeatStep(payload, run.id, plan.leaseMinutes));
+
+    const resolveClosingRefs = async (authorized: boolean) => {
+      const read = await readPr(payload.repository, payload.pullRequest);
+      if (!read.ok) return { ok: false, body: "", present: false, detail: read.error };
+      const needed = issues.filter((issue: any) => issue.completes);
+      const numbers = new Set((read.pr.closingIssuesReferences ?? []).map((issue) => issue.number));
+      const present = needed.every((issue: any) => {
+        const number = Number(issue.url.match(/\/issues\/(\d+)/)?.[1] ?? "0");
+        return numbers.has(number) || new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\s+#${number}\\b`, "i").test(read.pr.body);
+      });
+      if (present || !authorized || needed.length === 0) {
+        return { ok: true, body: read.pr.body, present, detail: present ? "present" : "missing" };
+      }
+      const lines = needed
+        .map((issue: any) => Number(issue.url.match(/\/issues\/(\d+)/)?.[1] ?? "0"))
+        .filter((number: number) => number > 0)
+        .map((number: number) => `Closes #${number}`)
+        .filter((line: string) => !read.pr.body.includes(line));
+      if (lines.length === 0) return { ok: true, body: read.pr.body, present: true, detail: "present" };
+      const body = `${read.pr.body.trim()}\n\n${lines.join("\n")}\n`;
+      const edit = await gh(["pr", "edit", String(payload.pullRequest), "--repo", payload.repository, "--body-file", "-"], { input: body });
+      return edit.ok
+        ? { ok: true, body, present: true, detail: "added" }
+        : { ok: false, body: read.pr.body, present, detail: edit.stderr };
     };
 
-    // Already merged: only finalization remains.
-    if (currentPr.state === "MERGED") {
-      const mergeSha = currentPr.mergeCommit?.oid ?? "";
-      const postStarted = yield* step("post-merge-clock", {
+    // ---- Finalize (shared by the live and already-merged paths) -------------
+
+    const finalize = function* (mergedSha: string, mergedBase: string, alreadyMerged: boolean) {
+      const postStarted = yield* step(`post-clock-${alreadyMerged ? "resume" : "live"}`, {
         returns: Schema.Struct({ nowMs: Schema.Number }),
       }, Effect.sync(() => ({ nowMs: Date.now() })));
       const postDeadline = postStarted.nowMs + plan.postMergeTimeoutMinutes * 60_000;
-      let post: ObserveResult | null = null;
-      let resumePoll = 0;
-      while (mergeSha && resumePoll < 60) {
-        const attempt = yield* step(`post-merge-ci-${resumePoll}`, { returns: ObserveSchema }, Effect.sync(() =>
-          observeCi(payload.repository, mergeSha, base, postDeadline, plan.postMergeTimeoutMinutes),
-        ));
-        post = attempt;
-        if (attempt.observation.state === "passing" || attempt.nowMs > postDeadline) break;
-        yield* sleep(`post-merge-wait-${resumePoll}`, `${plan.ciPollSeconds} seconds`);
-        resumePoll += 1;
+      let postObservation: Observation | null = null;
+      let postPoll = 0;
+      while (true) {
+        const observed = yield* step(`post-observe-${alreadyMerged ? "r" : "l"}-${postPoll}`, {
+          returns: ObserveSchema,
+        }, io((signal) => observe({
+          repository: payload.repository,
+          number: payload.pullRequest,
+          sha: mergedSha,
+          base: mergedBase,
+          required: plan.require,
+          protectionPolicy: plan.protectionPolicy,
+          reviewsPolicy: plan.reviewsPolicy,
+          deadlineMs: postDeadline,
+          timeoutMinutes: plan.postMergeTimeoutMinutes,
+          signal,
+        })));
+        postObservation = observed.observation;
+        if (postObservation.state === "passing" || observed.nowMs > postDeadline) break;
+        yield* sleep(`post-wait-${alreadyMerged ? "r" : "l"}-${postPoll}`, `${plan.ciPollSeconds} seconds`);
+        postPoll += 1;
       }
-      const issueResults = mergeSha
-        ? yield* step("post-merge-issues", { returns: IssueResultSchema }, Effect.sync(() =>
-            finalizeIssues({
-              repository: payload.repository,
-              number: payload.pullRequest,
-              issues,
-              mergeSha,
-              comment: plan.commentOnIssues,
-              summary: `Delivered in ${payload.repository}#${payload.pullRequest} at ${mergeSha}.`,
-            }),
-          ))
-        : [];
-      const cleanup = mergeSha && worktreeResult.path
-        ? yield* step("post-merge-cleanup", { returns: CleanupSchema }, Effect.sync(() =>
-            cleanupResources({
-              worktree: worktreeResult,
-              branch: currentPr.headRefName,
-              head: currentPr.headRefOid,
-              mergeSha,
-              authorized: plan.removeWorktree,
-              deleteRemoteBranch: plan.deleteRemoteBranch,
-              requireAncestry: false,
-            }),
-          ))
-        : {
-            worktree: worktreeResult.path,
-            removed: false,
-            branchDeleted: false,
-            remoteBranchDeleted: false,
-            reasons: ["no merge commit or worktree to clean up"],
-          };
-      const validated = post?.observation.state === "passing" && Boolean(mergeSha);
-      const preMerge = lastObserved
-        ? {
-            state: lastObserved.state,
-            evidence: lastObserved.evidence,
-            head: lastObserved.head,
-            checks: lastObserved.checks,
-          }
-        : undefined;
+      const validated = postObservation?.state === "passing" && postObservation.authority.executed;
+      const issueResults = yield* step("post-merge-issues", { returns: Schema.Array(IssueSchema) }, io(() =>
+        reconcileIssues({
+          repository: payload.repository,
+          number: payload.pullRequest,
+          mergeSha: mergedSha,
+          issues,
+          comment: plan.commentOnIssues,
+          summary: [
+            "Delivered by the pr-delivery workflow.",
+            "",
+            `Pull request: #${payload.pullRequest}`,
+            `Integrated commit: ${mergedSha}`,
+            `CircleCI on the integrated commit: ${validated ? "passed" : postObservation?.state ?? "unverified"}`,
+            allChangedFiles.length > 0 ? `Changed: ${[...new Set(allChangedFiles)].slice(0, 12).join(", ")}` : "",
+          ].join("\n"),
+        }),
+      ));
+      const cleanup = yield* step("cleanup", { returns: CleanupSchema }, io((signal) =>
+        cleanupWorktree({
+          worktree,
+          branch: initialPr.headRefName,
+          deliveredHead: currentHead,
+          mergeSha: mergedSha,
+          merged: Boolean(mergedSha),
+          authorized: plan.removeWorktree,
+          removeAdopted: plan.removeAdopted,
+          signal,
+        }),
+      ));
+      const delivery = deliveryOutcome(postObservation?.state ?? null, validated);
       return finish("merged", {
+        delivery,
         validated,
-        mergeCommit: mergeSha || null,
-        ...(preMerge ? { preMergeCi: preMerge } : {}),
-        postMergeCi: post
+        mergeCommit: mergedSha,
+        baseBranch: mergedBase,
+        postMergeCi: postObservation
           ? {
-              state: post.observation.state,
-              evidence: post.observation.evidence,
-              head: post.observation.head,
+              state: postObservation.state,
+              evidence: postObservation.evidence,
+              head: postObservation.head,
               validated,
-              checks: post.observation.checks,
+              checks: postObservation.checks,
             }
           : null,
         issues: issueResults,
-        blockers: validated ? [] : ["post-merge-ci-unverified"],
         cleanup,
+        blockers: validated
+          ? []
+          : [postObservation?.state === "failing" ? "post-merge-ci-failed" : "post-merge-ci-unverified"],
       });
-    }
+    };
 
-    const heartbeat = (label: string) =>
-      step(`heartbeat-${label}`, { returns: OkSchema }, heartbeatStep(payload, run.id, plan.leaseMinutes));
+    if (initialPr.state === "MERGED" && initialPr.mergeCommit?.oid) {
+      return yield* finalize(initialPr.mergeCommit.oid, initialPr.baseRefName, true);
+    }
 
     while (true) {
       const clock = yield* step(`clock-${round}-${poll}`, {
@@ -1889,42 +2060,70 @@ export default workflow(
       }, Effect.sync(() => ({ nowMs: Date.now(), expired: Date.now() > deadline })));
       if (clock.expired) return blocked(["execution-budget-exhausted"], "budget-exhausted");
 
-      const observed = yield* step(`observe-${round}-${poll}`, { returns: ObserveSchema }, Effect.sync(() => {
-        // Read the PR head first so an external push is observed on the exact new
-        // commit instead of inspecting the stale head forever.
-        const current = readPullRequest(payload.repository, payload.pullRequest);
-        const sha = current.ok ? current.pr.headRefOid : currentHead;
-        const branch = current.ok ? current.pr.baseRefName : base;
-        return observeCi(payload.repository, sha, branch, ciDeadline, plan.ciTimeoutMinutes);
-      }));
-      let observation = observed.observation;
-      ciDeadline = ciDeadline || observed.deadlineMs;
+      const owner = yield* owned(`loop-${round}-${poll}`);
+      if (!owner.owned) return blocked([`lock-lost:${owner.holder}`]);
 
-      if (observation.head !== currentHead || observation.base !== base) {
-        currentHead = observation.head;
-        base = observation.base;
-        lastObserved = null;
-        awaitingResult = false;
-        awaitingAttemptId = null;
+      const prNow = yield* step(`head-${round}-${poll}`, {
+        returns: Schema.Struct({
+          ok: Schema.Boolean,
+          head: Schema.String,
+          base: Schema.String,
+          remoteHead: Schema.String,
+          error: Schema.optional(Schema.String),
+        }),
+      }, io(async () => {
+        const read = await readPr(payload.repository, payload.pullRequest);
+        const remote = await git(worktree.mainPath, ["ls-remote", "origin", `refs/heads/${initialPr.headRefName}`]);
+        return read.ok
+          ? {
+              ok: true,
+              head: read.pr.headRefOid,
+              base: read.pr.baseRefName,
+              remoteHead: remote.ok ? remote.stdout.split(/\s+/)[0] ?? "" : "",
+            }
+          : { ok: false, head: currentHead, base, remoteHead: "", error: read.error };
+      }));
+      if (!prNow.ok) return blocked([`pr-unreadable: ${prNow.error ?? "unknown"}`]);
+      const reconciliation = reconcileUpdate({
+        currentHead,
+        currentBase: base,
+        prHead: prNow.head,
+        prBase: prNow.base,
+        remoteHead: prNow.remoteHead,
+      });
+      if (reconciliation === "external-base") {
+        return blocked(["external-base-update"], "blocked", { baseBranch: prNow.base });
       }
+      if (reconciliation === "external-head") {
+        return blocked(["external-head-update"], "blocked", { head: prNow.head });
+      }
+
+      const observed = yield* step(`observe-${round}-${poll}`, { returns: ObserveSchema }, io((signal) =>
+        observe({
+          repository: payload.repository,
+          number: payload.pullRequest,
+          sha: currentHead,
+          base,
+          required: plan.require,
+          protectionPolicy: plan.protectionPolicy,
+          reviewsPolicy: plan.reviewsPolicy,
+          deadlineMs: ciDeadline,
+          timeoutMinutes: plan.ciTimeoutMinutes,
+          signal,
+        }),
+      ));
+      const observation = observed.observation;
+      ciDeadline = ciDeadline || observed.deadlineMs;
       finalObservation = observation;
 
       if (observation.state === "pending" || observation.state === "none" || observation.state === "unknown") {
         if (observed.nowMs > ciDeadline) {
           return blocked(
-            [observation.state === "pending" ? "ci-results-did-not-settle" : "ci-evidence-missing"],
+            [observation.state === "pending" ? "ci-results-did-not-settle" : "ci-evidence-insufficient"],
             "budget-exhausted",
-            {
-              preMergeCi: {
-                state: observation.state,
-                evidence: observation.evidence,
-                head: observation.head,
-                checks: observation.checks,
-              },
-            },
+            { preMergeCi: preMerge() },
           );
         }
-        yield* heartbeat(`wait-${round}-${poll}`);
         yield* sleep(`poll-${round}-${poll}`, `${plan.ciPollSeconds} seconds`);
         poll += 1;
         continue;
@@ -1940,14 +2139,14 @@ export default workflow(
           episodeDiagnosed = false;
           pendingDiagnosis = null;
           reconsider = false;
-          inconclusiveCount = 0;
+          inconclusive = 0;
         } else if (classification.outcome === "no-observable-progress") {
           stagnation = applyStagnation(stagnation, classification.outcome, true);
         } else if (classification.outcome === "regression") {
           stagnation = 0;
           episodeDiagnosed = false;
         } else if (classification.outcome === "inconclusive") {
-          inconclusiveCount += 1;
+          inconclusive += 1;
         }
         progressHistory.push({
           round: attemptRound,
@@ -1955,7 +2154,7 @@ export default workflow(
           before: (lastObserved?.failures ?? []).map(failureId),
           after: observation.failures.map(failureId),
         });
-        yield* step(`record-outcome-${attemptRound}-${attemptId === awaitingAttemptId ? "open" : "own"}`, { returns: OkSchema }, recordOutcomeStep(payload, {
+        yield* step(`outcome-${attemptRound}`, { returns: OkSchema }, recordOutcomeStep(payload, {
           attemptId,
           head: observation.head,
           observation,
@@ -1963,8 +2162,6 @@ export default workflow(
           stagnation,
           episodeDiagnosed,
         }));
-        awaitingResult = false;
-        awaitingAttemptId = null;
         const completed = {
           ...(currentAttempts.find((candidate) => candidate.id === attemptId) ?? openAttempt ?? {}),
           round: attemptRound,
@@ -1976,224 +2173,151 @@ export default workflow(
         const index = currentAttempts.findIndex((candidate) => candidate.id === attemptId);
         if (index >= 0) currentAttempts[index] = completed;
         else currentAttempts.push(completed);
+        awaitingResult = false;
+        awaitingAttemptId = null;
       }
 
       if (observation.state === "passing") {
-        const checks = observation.checks;
         yield* step(`state-passing-${round}-${poll}`, { returns: OkSchema }, recordStateStep(payload, {
           stagnation,
           episodeDiagnosed,
           observation,
           head: observation.head,
+          base,
         }));
-        const eligibility = yield* step(`eligibility-${round}-${poll}`, { returns: EligibilitySchema }, Effect.sync(() =>
-          evaluateEligibility({
+
+        const prFiles = yield* step(`pr-diff-${round}-${poll}`, { returns: DiffSchema }, io(() => prDiff(worktree.path, base)));
+        const closing = yield* step(`closing-${round}-${poll}`, {
+          returns: Schema.Struct({ ok: Schema.Boolean, body: Schema.String, present: Schema.Boolean, detail: Schema.String }),
+        }, io(() => resolveClosingRefs(plan.mergeAuthorized)));
+        if (!closing.ok) return blocked([`closing-reference-check-failed: ${closing.detail}`]);
+        if (!closing.present) return blocked(["closing-reference-missing"]);
+
+        const revalidated = yield* step(`eligibility-${round}-${poll}`, { returns: EligibilitySchema }, io((signal) =>
+          eligibilityFacts({
             repository: payload.repository,
             number: payload.pullRequest,
-            base,
             expectedHead: currentHead,
             observation,
-            changedFiles: allChangedFiles,
+            changedFiles: prFiles.files,
             documentationRequired,
-            issues,
+            documentationAccepted,
+            closingRefsRequired: issues.some((issue: any) => issue.completes),
+            closingRefsPresent: closing.present,
+            protectionPolicy: plan.protectionPolicy,
+            reviewsPolicy: plan.reviewsPolicy,
+            signal,
           }),
         ));
-        if (eligibility.blockers.length > 0) {
-          return blocked(eligibility.blockers, "blocked", {
-            head: eligibility.head,
-            baseBranch: eligibility.base,
-            preMergeCi: { state: observation.state, evidence: observation.evidence, head: observation.head, checks },
-          });
+        if (revalidated.blockers.length > 0) {
+          return blocked(revalidated.blockers, "blocked", { head: revalidated.head, baseBranch: revalidated.base });
         }
         if (!plan.mergeAuthorized) {
-          return finish("ready", {
-            head: eligibility.head,
-            baseBranch: eligibility.base,
-            preMergeCi: { state: observation.state, evidence: observation.evidence, head: observation.head, checks },
-          });
-        }
-        if (!eligibility.closingRefsPresent) {
-          const edit = yield* step(`closing-refs-${round}-${poll}`, { returns: OkSchema }, Effect.sync(() => {
-            const lines = issues
-              .filter((issue: any) => issue.completes)
-              .map((issue: any) => Number(issue.url.match(/\/issues\/(\d+)/)?.[1] ?? "0"))
-              .filter((number: number) => number > 0)
-              .map((number: number) => `Closes #${number}`)
-              .filter((line: string) => !eligibility.body.includes(line));
-            if (lines.length === 0) return { ok: false };
-            const body = `${eligibility.body.trim()}\n\n${lines.join("\n")}\n`;
-            return gh(
-              ["pr", "edit", String(payload.pullRequest), "--repo", payload.repository, "--body-file", "-"],
-              { input: body },
-            ).ok
-              ? { ok: true }
-              : { ok: false };
-          }));
-          if (!edit.ok) return blocked(["closing-reference-edit-failed"]);
+          return finish("ready", { delivery: "ready", head: revalidated.head, baseBranch: revalidated.base });
         }
 
-        const revalidated = yield* step(`premerge-${round}-${poll}`, {
-          returns: Schema.Struct({ ok: Schema.Boolean, head: Schema.String, base: Schema.String, merged: Schema.Boolean, error: Schema.optional(Schema.String) }),
-        }, Effect.sync(() => {
-          const read = readPullRequest(payload.repository, payload.pullRequest);
-          return read.ok
-            ? { ok: true, head: read.pr.headRefOid, base: read.pr.baseRefName, merged: read.pr.state === "MERGED" }
-            : { ok: false, head: currentHead, base, merged: false, error: read.error };
-        }));
-        if (!revalidated.merged && (!revalidated.ok || revalidated.head !== currentHead || revalidated.base !== base)) {
-          currentHead = revalidated.head;
-          base = revalidated.base;
-          lastObserved = null;
-          poll += 1;
-          continue;
+        // Revalidate the complete gate immediately before the mutation.
+        const immediately = yield* step(`premerge-${round}-${poll}`, { returns: EligibilitySchema }, io((signal) =>
+          eligibilityFacts({
+            repository: payload.repository,
+            number: payload.pullRequest,
+            expectedHead: currentHead,
+            observation,
+            changedFiles: prFiles.files,
+            documentationRequired,
+            documentationAccepted,
+            closingRefsRequired: issues.some((issue: any) => issue.completes),
+            closingRefsPresent: closing.present,
+            protectionPolicy: plan.protectionPolicy,
+            reviewsPolicy: plan.reviewsPolicy,
+            signal,
+          }),
+        ));
+        if (immediately.blockers.length > 0) return blocked(immediately.blockers);
+        if (immediately.head !== currentHead || immediately.base !== base) {
+          return blocked(["head-changed-before-merge"]);
         }
+        const mergeOwner = yield* owned(`before-merge-${round}-${poll}`);
+        if (!mergeOwner.owned) return blocked([`lock-lost:${mergeOwner.holder}`]);
 
         const merge = yield* step(`merge-${round}-${poll}`, {
-          returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String, merged: Schema.Boolean }),
-        }, Effect.sync(() => {
-          const read = readPullRequest(payload.repository, payload.pullRequest);
-          if (read.ok && read.pr.state === "MERGED") return { ok: true, detail: "already merged", merged: true };
+          returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }),
+        }, io(async () => {
           const method = plan.mergeMethod === "squash" ? "--squash" : plan.mergeMethod === "rebase" ? "--rebase" : "--merge";
-          const result = gh([
-            "pr",
-            "merge",
-            String(payload.pullRequest),
-            "--repo",
-            payload.repository,
-            method,
-            "--match-head-commit",
-            currentHead,
-          ]);
-          if (result.ok) return { ok: true, detail: "merged", merged: true };
-          const after = readPullRequest(payload.repository, payload.pullRequest);
-          if (after.ok && after.pr.state === "MERGED") return { ok: true, detail: "merged after a retried read", merged: true };
-          return { ok: false, detail: result.stderr || result.stdout, merged: false };
+          const args = ["pr", "merge", String(payload.pullRequest), "--repo", payload.repository, method, "--match-head-commit", currentHead];
+          if (plan.deleteRemoteBranch) args.push("--delete-branch");
+          const result = await gh(args);
+          if (result.ok) return { ok: true, detail: "merged" };
+          const after = await readPr(payload.repository, payload.pullRequest);
+          if (after.ok && after.pr.state === "MERGED") return { ok: true, detail: "merged after retry read" };
+          return { ok: false, detail: result.stderr || result.stdout };
         }));
         if (!merge.ok) return blocked([`merge-failed: ${merge.detail}`]);
 
-        const merged = yield* step("merge-confirm", {
-          returns: Schema.Struct({ state: Schema.String, mergeSha: Schema.NullOr(Schema.String), base: Schema.String, head: Schema.String }),
-        }, Effect.sync(() => {
-          const read = readPullRequest(payload.repository, payload.pullRequest);
+        const confirmed = yield* step("merge-confirm", {
+          returns: Schema.Struct({
+            state: Schema.String,
+            mergeSha: Schema.NullOr(Schema.String),
+            base: Schema.String,
+            head: Schema.String,
+            mergedAt: Schema.NullOr(Schema.String),
+          }),
+        }, io(async () => {
+          const read = await readPr(payload.repository, payload.pullRequest);
           return read.ok
-            ? { state: read.pr.state, mergeSha: read.pr.mergeCommit?.oid ?? null, base: read.pr.baseRefName, head: read.pr.headRefOid }
-            : { state: "UNKNOWN", mergeSha: null, base, head: currentHead };
-        }));
-        if (merged.state !== "MERGED" || !merged.mergeSha) return blocked(["merge-not-confirmed"]);
-
-        yield* step("remember-merge", { returns: OkSchema }, recordStateStep(payload, {
-          stagnation,
-          episodeDiagnosed,
-          head: merged.head,
-          observation,
-        }));
-
-        const postStart = yield* step("post-clock", {
-          returns: Schema.Struct({ nowMs: Schema.Number }),
-        }, Effect.sync(() => ({ nowMs: Date.now() })));
-        const postDeadline = postStart.nowMs + plan.postMergeTimeoutMinutes * 60_000;
-        let postPoll = 0;
-        let postObservation: Observation | null = null;
-        while (postPoll < 60) {
-          const post = yield* step(`post-observe-${postPoll}`, { returns: ObserveSchema }, Effect.sync(() =>
-            observeCi(payload.repository, merged.mergeSha as string, merged.base, postDeadline, plan.postMergeTimeoutMinutes),
-          ));
-          postObservation = post.observation;
-          if (postObservation.state === "passing" || post.nowMs > postDeadline) break;
-          yield* sleep(`post-poll-${postPoll}`, `${plan.ciPollSeconds} seconds`);
-          postPoll += 1;
-        }
-        const postValidated = postObservation?.state === "passing";
-        const issueResults = yield* step("post-merge-issues", { returns: IssueResultSchema }, Effect.sync(() =>
-          finalizeIssues({
-            repository: payload.repository,
-            number: payload.pullRequest,
-            issues,
-            mergeSha: merged.mergeSha as string,
-            comment: plan.commentOnIssues,
-            summary: [
-              "Delivered by the pr-delivery workflow.",
-              "",
-              `Pull request: #${payload.pullRequest}`,
-              `Integrated commit: ${merged.mergeSha}`,
-              `Verified CircleCI on the integrated commit: ${postValidated ? "passing" : "not verified"}`,
-              allChangedFiles.length > 0 ? `Changed: ${[...new Set(allChangedFiles)].slice(0, 12).join(", ")}` : "",
-            ].join("\n"),
-          }),
-        ));
-
-        const cleanup = yield* step("cleanup", { returns: CleanupSchema }, Effect.sync(() =>
-          cleanupResources({
-            worktree: worktreeResult,
-            branch: currentPr.headRefName,
-            head: merged.head,
-            mergeSha: merged.mergeSha as string,
-            authorized: plan.removeWorktree,
-            deleteRemoteBranch: plan.deleteRemoteBranch,
-            requireAncestry: plan.mergeMethod === "merge",
-          }),
-        ));
-
-        return finish("merged", {
-          validated: postValidated,
-          mergeCommit: merged.mergeSha,
-          head: merged.head,
-          baseBranch: merged.base,
-          preMergeCi: { state: observation.state, evidence: observation.evidence, head: observation.head, checks },
-          postMergeCi: postObservation
             ? {
-                state: postObservation.state,
-                evidence: postObservation.evidence,
-                head: postObservation.head,
-                validated: postValidated,
-                checks: postObservation.checks,
+                state: read.pr.state,
+                mergeSha: read.pr.mergeCommit?.oid ?? null,
+                base: read.pr.baseRefName,
+                head: read.pr.headRefOid,
+                mergedAt: read.pr.mergedAt,
               }
-            : null,
-          issues: issueResults,
-          cleanup,
-          blockers: postValidated
-            ? []
-            : [postObservation?.state === "failing" ? "post-merge-ci-failed" : "post-merge-ci-unverified"],
-        });
+            : { state: "UNKNOWN", mergeSha: null, base, head: currentHead, mergedAt: null };
+        }));
+        if (confirmed.state !== "MERGED" || !confirmed.mergeSha || !confirmed.mergedAt) {
+          return blocked(["merge-not-confirmed"]);
+        }
+        return yield* finalize(confirmed.mergeSha, confirmed.base, false);
       }
 
       if (observation.infrastructure) {
-        if (infraRetries < plan.infrastructureRetries) {
-          const retry = yield* step(`ci-retry-${round}-${poll}`, {
-            returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }),
-          }, Effect.sync(() => {
-            const failing = observation.checks.find((check) => check.bucket === "fail" || check.bucket === "cancel");
-            const ids = parseCircleCiIds(failing?.url, failing?.description);
-            if (!ids.workflowId) return { ok: false, detail: "no CircleCI workflow id on the failing check" };
-            const rerun = circleCi(["workflow", "rerun", ids.workflowId, "--from-failed"]);
-            return { ok: rerun.ok, detail: rerun.ok ? "rerun requested" : rerun.stderr || rerun.stdout };
-          }));
-          infraRetries += 1;
-          if (retry.ok) {
-            yield* sleep(`ci-retry-wait-${round}-${poll}`, `${plan.ciPollSeconds} seconds`);
-            poll += 1;
-            continue;
-          }
-          escalations.push({ round, kind: "infrastructure-retry", available: false, detail: retry.detail });
-        } else {
+        if (infraRetries >= plan.infrastructureRetries) {
           return blocked(["infrastructure-retries-exhausted"]);
         }
+        const retry = yield* step(`ci-retry-${round}-${poll}`, {
+          returns: Schema.Struct({ ok: Schema.Boolean, detail: Schema.String }),
+        }, io(async () => {
+          const failing = observation.checks.find((check) => check.bucket === "fail" || check.bucket === "cancel");
+          const ids = parseCircleCiIds(failing?.url, failing?.description);
+          if (!ids.workflowId) return { ok: false, detail: "no CircleCI workflow id" };
+          const token = circleCiToken();
+          if (!token) return { ok: false, detail: "no CircleCI token" };
+          const rerun = await execAsync("circleci", ["workflow", "rerun", ids.workflowId, "--from-failed"], {
+            env: { CIRCLE_TOKEN: token },
+            timeout: 120_000,
+          });
+          return { ok: rerun.ok, detail: rerun.ok ? "rerun requested" : rerun.stderr };
+        }));
+        infraRetries += 1;
+        if (!retry.ok) return blocked([`infrastructure-retry-failed: ${retry.detail}`]);
+        yield* sleep(`ci-retry-wait-${round}-${poll}`, `${plan.ciPollSeconds} seconds`);
+        poll += 1;
+        continue;
       }
 
-      if (inconclusiveCount > plan.inconclusive) {
-        return blocked(["inconclusive-evidence-budget-exhausted"], "budget-exhausted");
-      }
+      if (inconclusive > plan.inconclusive) return blocked(["inconclusive-evidence-budget"], "budget-exhausted");
 
-      const escalatable = shouldRequestDiagnosis(stagnation, plan.stagnationThreshold, episodeDiagnosed);
-      const regressionEscalation = plan.diagnoseRegressions && classification.outcome === "regression";
-      if (escalatable || regressionEscalation) {
-        const clockNow = yield* step(`diagnosis-clock-${round}`, {
+      const escalation =
+        shouldRequestDiagnosis(stagnation, plan.stagnationThreshold, episodeDiagnosed) ||
+        (plan.diagnoseRegressions && classification.outcome === "regression");
+      if (escalation) {
+        const clockNow = yield* step(`diag-clock-${round}`, {
           returns: Schema.Struct({ nowMs: Schema.Number }),
         }, Effect.sync(() => ({ nowMs: Date.now() })));
         const cooling = cooldownUntil ? Date.parse(cooldownUntil) > clockNow.nowMs : false;
         if (payload.models.diagnosis && !cooling) {
           const diagnosis = yield* agent.try(`diagnose-${round}`, {
-            project: worktreeResult.path,
+            project: worktree.path,
             model: payload.models.diagnosis,
             interactionMode: "plan",
             runtimeMode: plan.runtimeMode,
@@ -2203,25 +2327,31 @@ export default workflow(
             brief: diagnosisBrief({
               repository: payload.repository,
               number: payload.pullRequest,
-              title: currentPr.title,
-              body: currentPr.body,
-              worktree: worktreeResult.path,
+              title: initialPr.title,
+              body: initialPr.body,
+              worktree: worktree.path,
               head: currentHead,
               base,
               observation,
               history: historyBrief([...history.attempts, ...currentAttempts]),
               skill: skills.diagnosingBugs,
-              diff: diffState(worktreeResult.path, base).patch.slice(0, 12_000),
+              diff: (yield* step(`diagnosis-diff-${round}`, { returns: DiffSchema }, io(() => prDiff(worktree.path, base)))).patch.slice(0, 12_000),
             }),
           });
           if (diagnosis.outcome === "failed") {
             availabilityFailures.push({ role: "diagnosis", model: payload.models.diagnosis.model, reason: diagnosis.reason });
             escalations.push({ round, kind: "diagnosis", available: false, detail: diagnosis.reason });
-            cooldownUntil = new Date(clockNow.nowMs + 30 * 60_000).toISOString();
+            cooldownUntil = new Date(clockNow.nowMs + plan.cooldownMinutes * 60_000).toISOString();
             yield* step(`cooldown-${round}`, { returns: OkSchema }, recordStateStep(payload, {
               stagnation,
               episodeDiagnosed: true,
               gptCooldownUntil: cooldownUntil,
+              availabilityFailure: {
+                role: "diagnosis",
+                model: payload.models.diagnosis.model,
+                reason: diagnosis.reason,
+                at: new Date(clockNow.nowMs).toISOString(),
+              },
             }));
             pendingDiagnosis = null;
             reconsider = true;
@@ -2231,7 +2361,7 @@ export default workflow(
               recommendation: diagnosis.value.recommendation,
               alternatives: diagnosis.value.alternatives,
             };
-            modelsUsed[1] = { ...modelsUsed[1], used: true };
+            models[1] = { ...models[1], used: true };
             escalations.push({ round, kind: "diagnosis", available: true, detail: diagnosis.value.rootCause });
             yield* step(`diagnosis-record-${round}`, { returns: WrittenSchema }, writeAttemptStep(payload, {
               id: `${run.id}-${round}-diagnosis`,
@@ -2252,12 +2382,19 @@ export default workflow(
               headAfter: null,
               pushed: false,
               changedFiles: [],
-              diffFingerprint: null,
+              attemptFingerprint: null,
+              attemptPatch: "",
               before: observation,
               after: null,
               classification: null,
               meaningfulChanges: false,
+              redEvidence: null,
               notes: ["specialist diagnosis"],
+            }));
+            yield* step(`escalation-state-${round}`, { returns: OkSchema }, recordStateStep(payload, {
+              stagnation,
+              episodeDiagnosed: true,
+              escalation: { round, kind: "diagnosis", available: true, detail: diagnosis.value.rootCause.slice(0, 300) },
             }));
           }
           episodeDiagnosed = true;
@@ -2274,11 +2411,11 @@ export default workflow(
       }
 
       if (corrections >= plan.corrections) return blocked(["correction-budget-exhausted"], "budget-exhausted");
-
-      yield* heartbeat(`correct-${round}`);
+      const beforeCorrection = yield* owned(`before-correct-${round}`);
+      if (!beforeCorrection.owned) return blocked([`lock-lost:${beforeCorrection.holder}`]);
 
       const correction = yield* agent.try(`correct-${round}`, {
-        project: worktreeResult.path,
+        project: worktree.path,
         model: payload.models.correction,
         runtimeMode: plan.runtimeMode,
         timeout: plan.agentTimeout,
@@ -2287,11 +2424,11 @@ export default workflow(
         brief: correctionBrief({
           repository: payload.repository,
           number: payload.pullRequest,
-          title: currentPr.title,
-          body: currentPr.body,
+          title: initialPr.title,
+          body: initialPr.body,
           objective: payload.objective,
-          acceptanceCriteria: payload.acceptanceCriteria,
-          worktree: worktreeResult.path,
+          criteria: payload.acceptanceCriteria,
+          worktree: worktree.path,
           head: currentHead,
           base,
           observation,
@@ -2299,23 +2436,28 @@ export default workflow(
           skills: [skills.diagnosingBugs, skills.tdd],
           diagnosis: pendingDiagnosis,
           reconsider,
+          redOnly: false,
         }),
       });
-
       if (correction.outcome === "failed") {
         availabilityFailures.push({ role: "correction", model: payload.models.correction.model, reason: correction.reason });
         return blocked([`correction-model-unavailable: ${correction.reason}`]);
       }
+      models[0] = { ...models[0], used: true };
+      const claimed = noteSkillClaims(correction.value.skills, [skills.diagnosingBugs, skills.tdd]);
+      skillsSeen.push(...claimed);
+      if (correction.value.documentation.required) {
+        documentationRequired = true;
+        documentationAccepted = correction.value.documentation.reviewed;
+      }
 
-      modelsUsed[0] = { ...modelsUsed[0], used: true };
-      const claimedSkills = noteSkillClaims(correction.value.skills, [skills.diagnosingBugs, skills.tdd]);
-      skillsSeen.push(...claimedSkills);
-      if (correction.value.documentation.required) documentationRequired = true;
-
-      const change = yield* step(`changes-${round}`, {
-        returns: Schema.Struct({ files: Schema.Array(Schema.String), patch: Schema.String, fingerprint: Schema.String }),
-      }, Effect.sync(() => diffState(worktreeResult.path, base)));
-      allChangedFiles = [...new Set([...allChangedFiles, ...change.files])];
+      const diff = yield* step(`attempt-diff-${round}`, { returns: DiffSchema }, io(() => attemptDiff(worktree.path, currentHead)));
+      if (diff.headMoved) {
+        return blocked(["agent-moved-head"], "blocked", {
+          preMergeCi: preMerge(),
+        });
+      }
+      allChangedFiles = [...new Set([...allChangedFiles, ...diff.files])];
       allChanges.push(...correction.value.changes);
 
       const attempt = {
@@ -2331,7 +2473,7 @@ export default workflow(
           hypothesis: correction.value.hypothesis,
           changes: correction.value.changes,
           expectedEffect: correction.value.expectedEffect,
-          skills: claimedSkills,
+          skills: claimed,
           documentation: correction.value.documentation,
           notes: correction.value.notes,
         },
@@ -2349,24 +2491,21 @@ export default workflow(
         headBefore: currentHead,
         headAfter: null,
         pushed: false,
-        changedFiles: change.files,
-        diffFingerprint: change.fingerprint,
+        changedFiles: diff.files,
+        attemptFingerprint: diff.fingerprint,
+        attemptPatch: diff.patch,
         before: observation,
         after: null,
         classification: null,
-        meaningfulChanges: change.files.length > 0 && change.patch.trim().length > 0,
+        meaningfulChanges: diff.files.length > 0,
+        redEvidence: null,
         notes: [] as string[],
       };
 
       if (!attempt.meaningfulChanges) {
         corrections += 1;
-        currentAttempts.push({
-          ...attempt,
-          kind: "no-change",
-          after: observation,
-          classification: "no-observable-progress",
-        });
-        yield* step(`shipped-noop-${round}`, { returns: WrittenSchema }, writeAttemptStep(payload, {
+        currentAttempts.push({ ...attempt, kind: "no-change", after: observation, classification: "no-observable-progress" });
+        yield* step(`noop-${round}`, { returns: WrittenSchema }, writeAttemptStep(payload, {
           ...attempt,
           kind: "no-change",
           notes: ["the agent produced no worktree change"],
@@ -2374,7 +2513,7 @@ export default workflow(
         yield* step(`noop-state-${round}`, { returns: OkSchema }, recordStateStep(payload, {
           stagnation,
           episodeDiagnosed,
-          lastObservation: observation,
+          observation,
           head: currentHead,
         }));
         pendingDiagnosis = null;
@@ -2386,21 +2525,26 @@ export default workflow(
         continue;
       }
 
+      const beforePush = yield* owned(`before-push-${round}`);
+      if (!beforePush.owned) return blocked([`lock-lost:${beforePush.holder}`]);
       yield* step(`pending-${round}`, { returns: WrittenSchema }, writeAttemptStep(payload, attempt));
-      const push = yield* step(`push-${round}`, { returns: PushSchema }, Effect.sync(() =>
+      const push = yield* step(`push-${round}`, { returns: PushSchema }, io(() =>
         commitAndPush({
-          worktree: worktreeResult.path,
-          mainPath: worktreeResult.mainPath,
-          branch: currentPr.headRefName,
+          worktree: worktree.path,
+          mainPath: worktree.mainPath,
+          branch: initialPr.headRefName,
           headBefore: currentHead,
           marker: `PR-Delivery-Attempt: ${run.id}/${round}`,
           message: `fix: address PR #${payload.pullRequest} CI failure`,
         }),
       ));
       if (!push.ok) return blocked([`push-failed: ${push.reason}`]);
-      yield* step(`pushed-${round}`, { returns: OkSchema }, markPushedStep(payload, attempt.id, push.head));
-
-      currentAttempts.push({ ...attempt, pushed: true, headAfter: push.head, after: null, classification: null });
+      yield* step(`pushed-${round}`, { returns: OkSchema }, updateAttemptStep(payload, {
+        id: attempt.id,
+        headAfter: push.head,
+        pushed: true,
+      }));
+      currentAttempts.push({ ...attempt, pushed: true, headAfter: push.head });
       corrections += 1;
       currentHead = push.head;
       lastObserved = observation;
@@ -2415,3 +2559,5 @@ export default workflow(
     }
   }),
 );
+
+export default workflowV2;

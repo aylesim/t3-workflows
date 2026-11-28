@@ -4,15 +4,15 @@
 authorized, merges it and finalizes the delivery. It is the first production-oriented workflow in
 this repository.
 
-- Procedure (current): `workflows/pr-delivery-v2.ts`, version `2`
-- Procedure (retained for the unfinished run it owns): `workflows/pr-delivery.ts`, version `1`
-- Decision logic: `workflows/pr-delivery/v2-logic.ts`
-- Git/process integration: `workflows/pr-delivery/v2-git.ts`
-- Tests: `tests/pr-delivery.v2.test.ts` (current), `tests/pr-delivery.logic.test.ts` (v1)
+- Procedure: `workflows/pr-delivery.ts`, version `2`
+- Decision logic: `workflows/pr-delivery/logic.ts`
+- Git/process integration: `workflows/pr-delivery/git.ts`
+- Tests: `tests/pr-delivery.test.ts`
 
-T3 requires an unfinished run's body and schemas to stay loadable. Version 1 therefore remains in
-the watched folder until its last run ends. Version 2 is what the CLI starts by default (highest
-version). Remove version 1 only after `t3 workflow list` has no unfinished `pr-delivery` v1 runs.
+Version 1 was retired after its last run ended blocked with no active, paused or awaiting-recovery
+run. Its store state and final run record are preserved in
+`archive/pr-delivery-v1-history.json`. The v1 definition and tests were removed; version 2 keeps its
+number so completed journals remain valid.
 
 CircleCI is the authoritative test environment. The workflow never runs the target project's test
 suite locally and never treats missing, pending, skipped, neutral or stale evidence as success.
@@ -117,7 +117,9 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
 4. **Resolve skills.** Find `diagnosing-bugs` and `tdd` as `SKILL.md` files in project-local and
    user-level folders. Availability is verified on disk; agent loading claims are recorded as
    reported because T3 exposes no skill event.
-5. **Load memory.** Read the state record and attempt records under the v2 PR namespace.
+5. **Load memory.** Read the versioned state record and attempt records. The PR lock is a separate
+   version-independent key (`pr-delivery/locks/<repo>#<n>`) so a future workflow version cannot
+   acquire a conflicting lock.
 6. **Inspect CircleCI for the exact head.** Read commit statuses, check runs and protection facts.
    Require the exact commit metadata; stale statuses are marked unknown. An explicit `require`
    policy names the authoritative checks. Neutral, skipped, cancelled, pending, unknown and absent
@@ -151,12 +153,16 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
 Keys:
 
 ```text
-pr-delivery/v1/<owner>/<repo>#<number>/state
-pr-delivery/v1/<owner>/<repo>#<number>/attempts/<attempt-id>
+pr-delivery/v2/<owner>/<repo>#<number>/state
+pr-delivery/v2/<owner>/<repo>#<number>/attempts/<attempt-id>
+pr-delivery/locks/<owner>/<repo>#<number>
 ```
 
-The state record holds the lock, consecutive stagnation, the episode-diagnosed flag, the last
-verified observation, the remembered worktree and the GPT cooldown. Attempt records hold:
+The state record holds consecutive stagnation, the episode-diagnosed flag, the last verified
+observation, the remembered worktree, persisted availability failures and the GPT cooldown. The PR
+lock is a separate, version-independent key so a future workflow version cannot acquire a
+conflicting lock. Version 1's final state and run result are preserved in
+`archive/pr-delivery-v1-history.json`, not in the live namespace. Attempt records hold:
 
 - attempt and run ids, round, kind (`correction`, `tdd-red`, `no-change`);
 - agent, provider, model and thread id;
@@ -177,7 +183,7 @@ independently.
 
 ## Decision policy
 
-Progress is decided in TypeScript (`workflows/pr-delivery/v2-logic.ts`), not by a model. When both
+Progress is decided in TypeScript (`workflows/pr-delivery/logic.ts`), not by a model. When both
 observations have reliable, complete test logs, the comparison uses stable test identities
 (`file::test name`); otherwise it falls back to check-level identities:
 
@@ -237,7 +243,7 @@ Remote branch deletion happens only through the authorized merge (`--delete-bran
 - Skill loading is agent-reported; provider events are not exposed to the workflow. Availability is
   verified on disk.
 - A TDD red state is recognized by the classification logic (`red-observed`), and the correction
-  brief can request a test-only change, but v2 does not yet automate the separate red commit and
+  brief can request a test-only change, but the current implementation does not yet automate the separate red commit and
   red-to-green sessions. Existing failing CI tests are the verified red evidence. This remains a
   correctness limitation for new regression coverage, not a safety blocker.
 - `t3 project add` calls the same server that runs the step. It must be asynchronous; a synchronous
@@ -269,7 +275,7 @@ the same run.
 ## Tests
 
 ```sh
-node --test --experimental-strip-types tests/pr-delivery.v2.test.ts tests/pr-delivery.logic.test.ts
+node --test --experimental-strip-types tests/pr-delivery.test.ts
 ```
 
 The test file covers the deterministic decision surface: successful CI, progressive resolution,

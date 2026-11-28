@@ -201,10 +201,10 @@ installed `app.asar`, in addition to the official authoring skill:
 
 ### Versioning and async I/O while correcting `pr-delivery` (2026-11-28)
 
-- **Two versions can be loaded from two files.** `workflow("pr-delivery", { version: 1 }, …)` in
-  `pr-delivery.ts` and `version: 2` in `pr-delivery-v2.ts` coexist; `t3 workflow start pr-delivery`
-  selects the highest version, while the unfinished v1 run keeps its journal and body. Keep v1 in
-  the watched folder until no v1 run is unfinished.
+- **Two versions can be loaded from two files.** During the v1→v2 correction,
+  `workflow("pr-delivery", { version: 1 }, …)` and `version: 2` coexisted; the CLI selected the
+  highest version while the unfinished v1 run kept its journal. The v1 run later ended blocked and
+  v1 was retired; version 2 remains under the canonical `pr-delivery.ts` name.
 - **`Effect.tryPromise` accepts an async function and works inside a step.** It was used to await
   subprocesses without blocking the server. A `step` whose promise rejects pauses the run; expected
   failures are returned as data instead.

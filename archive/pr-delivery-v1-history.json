@@ -1,0 +1,94 @@
+{
+  "retiredAt": "2026-11-28T15:45:02.856Z",
+  "reason": "pr-delivery v1 retired in favour of v2; no v1 run remained active, paused or awaiting recovery",
+  "store": [
+    {
+      "key": "pr-delivery/v1/aylesim/ContextNetwork#351/state",
+      "value": {
+        "version": 1,
+        "repository": "aylesim/ContextNetwork",
+        "number": 351,
+        "lock": null,
+        "stagnation": 0,
+        "episodeDiagnosed": false,
+        "lastObservation": null,
+        "lastHead": null,
+        "worktree": {
+          "path": "~/Aree/Founder/cn-343-persistence",
+          "mainPath": "~/Aree/Founder/ContextNetwork",
+          "created": false,
+          "projectRegistered": true
+        },
+        "gptCooldownUntil": null,
+        "runs": 3,
+        "updatedAt": "2026-11-28T15:42:22.341Z"
+      }
+    }
+  ],
+  "run": {
+    "runId": "3a030f430229c825df2b7c1894961852",
+    "status": "completed",
+    "pauses": 0,
+    "result": {
+      "repository": "aylesim/ContextNetwork",
+      "pullRequest": 351,
+      "url": "https://github.com/aylesim/ContextNetwork/pull/351",
+      "status": "blocked",
+      "validated": false,
+      "head": "3299c8c4fd405449c9f66e991d207b6d8422f4ce",
+      "baseBranch": "main",
+      "mergeCommit": null,
+      "preMergeCi": {
+        "state": "failing",
+        "evidence": "complete",
+        "head": "3299c8c4fd405449c9f66e991d207b6d8422f4ce",
+        "checks": [
+          {
+            "name": "ci/circleci: check",
+            "bucket": "fail",
+            "required": true,
+            "description": "Job failed. To see why, run the CircleCI CLI: circleci run get 9229473b-5c18-4fff-8139-7f9174a27e4b --failure-report",
+            "url": "https://app.circleci.com/workflow/0c1fb217-31e9-47c2-a6d0-513053372a39/job/3e2d0e17-74f2-42a3-b9be-b35a833c23d8"
+          }
+        ]
+      },
+      "postMergeCi": null,
+      "corrections": 0,
+      "stagnation": 0,
+      "progressHistory": [],
+      "models": [
+        {
+          "role": "correction",
+          "instanceId": "opencode",
+          "model": "opencode-go/deepseek-v4.1-flash",
+          "used": false
+        }
+      ],
+      "skills": [],
+      "escalations": [],
+      "availabilityFailures": [
+        {
+          "role": "correction",
+          "model": "opencode-go/deepseek-v4.1-flash",
+          "reason": "the agent's turn was stopped: it was not done after 45m"
+        }
+      ],
+      "changes": [],
+      "issues": [],
+      "cleanup": {
+        "worktree": "",
+        "removed": false,
+        "branchDeleted": false,
+        "remoteBranchDeleted": false,
+        "reasons": []
+      },
+      "blockers": [
+        "correction-model-unavailable: the agent's turn was stopped: it was not done after 45m"
+      ],
+      "memoryKey": "pr-delivery/v1/aylesim/ContextNetwork#351/state",
+      "historyCount": 0,
+      "worktreePath": "~/Aree/Founder/cn-343-persistence"
+    },
+    "endedAt": "2026-11-28T15:42:22.358Z"
+  }
+}

@@ -1,22 +1,13 @@
-// Pure decision logic for pr-delivery. No T3, Effect or I/O: every function here
-// is deterministic and unit-tested in tests/pr-delivery.logic.test.ts.
-//
-// The workflow body uses these functions to compare independently observed CI
-// results. An agent never controls the stagnation counter or the merge verdict.
+// Decision logic for pr-delivery. Pure and deterministic: no T3, Effect or
+// I/O. The v2 workflow keeps CircleCI authority, test-level progress, merge
+// requirements and cleanup safety here so they are unit-testable.
 
 import { createHash } from "node:crypto";
 
 export type ObservationState = "passing" | "failing" | "pending" | "none" | "unknown";
 export type CheckBucket = "pass" | "fail" | "pending" | "skip" | "cancel" | "unknown";
 export type EvidenceQuality = "complete" | "partial" | "missing";
-export type FailureKind =
-  | "test"
-  | "lint"
-  | "typecheck"
-  | "build"
-  | "config"
-  | "infra"
-  | "unknown";
+export type FailureKind = "test" | "lint" | "typecheck" | "build" | "config" | "infra" | "unknown";
 export type Classification =
   | "baseline"
   | "resolved"
@@ -33,6 +24,7 @@ export interface CheckResult {
   required: boolean;
   description?: string;
   url?: string;
+  stale?: boolean;
 }
 
 export interface FailureEvidence {
@@ -46,12 +38,38 @@ export interface FailureEvidence {
   logRef?: string;
 }
 
+export interface TestRecord {
+  id: string;
+  name: string;
+  status: "pass" | "fail" | "skip";
+  file?: string;
+}
+
+export interface CiAuthority {
+  expected: string[];
+  observed: string[];
+  failed: string[];
+  missing: string[];
+  executed: boolean;
+  passing: boolean;
+}
+
+export interface CiRequirements {
+  protection: "enforced" | "none" | "unknown";
+  reviewsRequired: boolean | "unknown";
+}
+
 export interface Observation {
   head: string;
   base: string;
   state: ObservationState;
   checks: CheckResult[];
   failures: FailureEvidence[];
+  tests: TestRecord[];
+  testsComplete: boolean;
+  apiOk: boolean;
+  authority: CiAuthority;
+  requirements: CiRequirements;
   infrastructure: boolean;
   evidence: EvidenceQuality;
   observedAt: string;
@@ -74,7 +92,6 @@ const LONG_HEX = /\b[0-9a-f]{8,}\b/g;
 const POSITION = /(?::\d+){1,3}\b/g;
 const ABS_PATH = /(?:\/Users|\/home|\/private|\/tmp|\/var)[^\s:]*/g;
 
-/** Collapse volatile parts of a log line so the same failure keeps its identity. */
 export function normalizeText(input: string, limit = 240): string {
   const text = input
     .replace(ANSI, "")
@@ -90,27 +107,130 @@ export function normalizeText(input: string, limit = 240): string {
   return text.slice(0, Math.max(0, limit));
 }
 
+export function normalizeRepository(repository: string): string {
+  return repository.trim().toLowerCase().replace(/\.git$/, "");
+}
+
+/** Version-independent lock namespace: every workflow version shares one PR lock. */
+export function prLockKey(repository: string, number: number): string {
+  return `pr-delivery/locks/${normalizeRepository(repository)}#${number}`;
+}
+
+export function sha256(input: string): string {
+  return createHash("sha256").update(input).digest("hex");
+}
+
 export function failureId(failure: Pick<FailureEvidence, "check" | "kind" | "signature">): string {
-  const key = `${failure.check.toLowerCase()}\n${failure.kind}\n${normalizeText(failure.signature)}`;
-  return createHash("sha1").update(key).digest("hex").slice(0, 16);
+  return sha256(
+    `${failure.check.toLowerCase()}\n${failure.kind}\n${normalizeText(failure.signature)}`,
+  ).slice(0, 16);
 }
 
 export function failureIds(observation: Observation): string[] {
   return [...new Set(observation.failures.map(failureId))].sort();
 }
 
-function byCheck(checks: CheckResult[]): Map<string, CheckBucket> {
-  return new Map(checks.map((check) => [check.name, check.bucket]));
+export function testId(file: string | undefined, name: string): string {
+  const normalized = normalizeText(name, 200);
+  return `${file ? normalizeText(file, 120) : ""}::${normalized}`;
 }
 
 function requiredChecks(observation: Observation): CheckResult[] {
   return observation.checks.filter((check) => check.required);
 }
 
-/**
- * Compare a correction's verified result with the verified failure state that
- * preceded it. Missing, pending or skipped evidence is never progress.
- */
+function byCheck(checks: CheckResult[]): Map<string, CheckBucket> {
+  return new Map(checks.map((check) => [check.name, check.bucket]));
+}
+
+function checkLevelComparison(
+  previous: Observation,
+  current: Observation,
+): ClassificationResult {
+  const empty = { resolved: [], persisted: [], added: [], regressions: [] };
+  const previousById = new Map(previous.failures.map((failure) => [failureId(failure), failure]));
+  const currentById = new Map(current.failures.map((failure) => [failureId(failure), failure]));
+  const previousChecks = byCheck(previous.checks);
+  const currentChecks = byCheck(current.checks);
+  const shared = [...previousChecks.keys()].filter((name) => currentChecks.has(name));
+  if (shared.length === 0) {
+    return { outcome: "inconclusive", ...empty, reason: "no comparable checks" };
+  }
+
+  const resolved: string[] = [];
+  const persisted: string[] = [];
+  const added: string[] = [];
+  const regressions: string[] = [];
+  let unverifiable = false;
+
+  for (const [id, failure] of previousById) {
+    if (currentById.has(id)) {
+      persisted.push(id);
+    } else if (currentChecks.get(failure.check) === "pass") {
+      resolved.push(id);
+    } else {
+      unverifiable = true;
+    }
+  }
+  for (const [id, failure] of currentById) {
+    if (previousById.has(id)) continue;
+    added.push(id);
+    if (previousChecks.get(failure.check) === "pass") regressions.push(id);
+  }
+
+  if (regressions.length > 0) {
+    return { outcome: "regression", resolved, persisted, added, regressions, reason: "previously passing checks now fail" };
+  }
+  if (resolved.length > 0 && added.length === 0 && !unverifiable) {
+    return { outcome: "progress", resolved, persisted, added, regressions, reason: "previous failures disappeared" };
+  }
+  if (resolved.length > 0 && (added.length > 0 || unverifiable)) {
+    return { outcome: "inconclusive", resolved, persisted, added, regressions, reason: "mixed or incomparable evidence" };
+  }
+  if (resolved.length === 0 && persisted.length > 0 && !unverifiable) {
+    return { outcome: "no-observable-progress", resolved, persisted, added, regressions, reason: "the same failures persist" };
+  }
+  if (resolved.length === 0 && persisted.length === 0 && added.length > 0) {
+    return { outcome: "inconclusive", resolved, persisted, added, regressions, reason: "a different failure set was observed" };
+  }
+  return { outcome: "inconclusive", resolved, persisted, added, regressions, reason: "evidence cannot be compared" };
+}
+
+function testLevelComparison(
+  previous: Observation,
+  current: Observation,
+): ClassificationResult | null {
+  if (!previous.testsComplete || !current.testsComplete) return null;
+  const previousTests = new Map(previous.tests.map((test) => [test.id, test]));
+  const currentTests = new Map(current.tests.map((test) => [test.id, test]));
+  const shared = [...previousTests.keys()].filter((id) => currentTests.has(id));
+  if (shared.length === 0) return null;
+
+  const previousFails = new Set(previous.tests.filter((test) => test.status === "fail").map((test) => test.id));
+  const currentFails = new Set(current.tests.filter((test) => test.status === "fail").map((test) => test.id));
+  const currentPass = new Set(current.tests.filter((test) => test.status === "pass").map((test) => test.id));
+  const previousPass = new Set(previous.tests.filter((test) => test.status === "pass").map((test) => test.id));
+
+  const resolved = [...previousFails].filter((id) => currentPass.has(id) && !currentFails.has(id));
+  const persisted = [...previousFails].filter((id) => currentFails.has(id));
+  const regressions = [...currentFails].filter((id) => previousPass.has(id));
+  const added = [...currentFails].filter((id) => !previousFails.has(id) && !regressions.includes(id));
+
+  if (regressions.length > 0) {
+    return { outcome: "regression", resolved, persisted, added, regressions, reason: "a previously passing test now fails" };
+  }
+  if (resolved.length > 0 && added.length === 0) {
+    return { outcome: "progress", resolved, persisted, added, regressions, reason: `${resolved.length} previously failing test(s) now pass` };
+  }
+  if (resolved.length === 0 && persisted.length > 0) {
+    return { outcome: "no-observable-progress", resolved, persisted, added, regressions, reason: "the same tests still fail" };
+  }
+  if (resolved.length > 0 && added.length > 0) {
+    return { outcome: "inconclusive", resolved, persisted, added, regressions, reason: "tests resolved and new tests failed" };
+  }
+  return null;
+}
+
 export function classifyProgress(
   previous: Observation | undefined,
   current: Observation,
@@ -124,21 +244,13 @@ export function classifyProgress(
     return { outcome: "inconclusive", ...empty, reason: "CI results are still pending" };
   }
   if (current.state === "none" || current.state === "unknown") {
-    return {
-      outcome: "inconclusive",
-      ...empty,
-      reason: `no usable CI evidence (${current.state})`,
-    };
+    return { outcome: "inconclusive", ...empty, reason: `no usable CI evidence (${current.state})` };
   }
   if (current.state === "passing") {
-    if (current.failures.length === 0) {
-      return { outcome: "resolved", ...empty, reason: "every required check passed" };
+    if (current.failures.length === 0 && current.authority.passing) {
+      return { outcome: "resolved", ...empty, reason: "the authoritative CircleCI check passed" };
     }
-    return {
-      outcome: "inconclusive",
-      ...empty,
-      reason: "the rollup is passing but failure evidence is present",
-    };
+    return { outcome: "inconclusive", ...empty, reason: "the rollup passes without authoritative execution evidence" };
   }
   if (current.evidence === "missing") {
     return { outcome: "inconclusive", ...empty, reason: "failure evidence could not be retrieved" };
@@ -157,7 +269,7 @@ export function classifyProgress(
         persisted: [],
         added: matched.map(failureId).sort(),
         regressions: [],
-        reason: "the expected red failure was observed",
+        reason: "the expected red regression test failed",
       };
     }
   }
@@ -168,109 +280,15 @@ export function classifyProgress(
     return { outcome: "inconclusive", ...empty, reason: "the compared observations are the same commit" };
   }
 
-  const previousChecks = byCheck(previous.checks);
-  const currentChecks = byCheck(current.checks);
-  const sharedChecks = [...previousChecks.keys()].filter((name) => currentChecks.has(name));
-  if (sharedChecks.length === 0) {
-    return {
-      outcome: "inconclusive",
-      ...empty,
-      reason: "the two observations have no comparable checks",
-    };
-  }
-
-  const previousById = new Map(previous.failures.map((failure) => [failureId(failure), failure]));
-  const currentById = new Map(current.failures.map((failure) => [failureId(failure), failure]));
-
-  const resolved: string[] = [];
-  const persisted: string[] = [];
-  const added: string[] = [];
-  const regressions: string[] = [];
-  let unverifiableResolution = false;
-
-  for (const [id, failure] of previousById) {
-    if (currentById.has(id)) {
-      persisted.push(id);
-      continue;
-    }
-    if (currentChecks.get(failure.check) === "pass") resolved.push(id);
-    else unverifiableResolution = true;
-  }
-  for (const [id, failure] of currentById) {
-    if (previousById.has(id)) continue;
-    added.push(id);
-    if (previousChecks.get(failure.check) === "pass") regressions.push(id);
-  }
-
-  resolved.sort();
-  added.sort();
-  regressions.sort();
-
-  if (regressions.length > 0) {
-    return {
-      outcome: "regression",
-      resolved,
-      persisted,
-      added,
-      regressions,
-      reason: `previously passing checks now fail: ${regressions.length}`,
-    };
-  }
-  if (resolved.length > 0 && added.length === 0 && !unverifiableResolution) {
-    return {
-      outcome: "progress",
-      resolved,
-      persisted,
-      added,
-      regressions,
-      reason: `resolved ${resolved.length} previously observed failure(s) without new failures`,
-    };
-  }
-  if (resolved.length > 0 && (added.length > 0 || unverifiableResolution)) {
-    return {
-      outcome: "inconclusive",
-      resolved,
-      persisted,
-      added,
-      regressions,
-      reason: "some failures disappeared while other evidence changed incomparably",
-    };
-  }
-  if (resolved.length === 0 && persisted.length > 0 && !unverifiableResolution) {
-    return {
-      outcome: "no-observable-progress",
-      resolved,
-      persisted,
-      added,
-      regressions,
-      reason: "the same failure identities persist after the correction",
-    };
-  }
-  if (resolved.length === 0 && persisted.length === 0 && added.length > 0) {
-    return {
-      outcome: "inconclusive",
-      resolved,
-      persisted,
-      added,
-      regressions,
-      reason: "a different, incomparable failure set was observed",
-    };
-  }
-  return {
-    outcome: "inconclusive",
-    resolved,
-    persisted,
-    added,
-    regressions,
-    reason: "the available evidence cannot be compared reliably",
-  };
+  const testLevel = testLevelComparison(previous, current);
+  if (testLevel) return testLevel;
+  return checkLevelComparison(previous, current);
 }
 
 export function isProgress(outcome: Classification): boolean {
   return outcome === "progress" || outcome === "resolved";
 }
 
-/** Observable stagnation only counts meaningful corrections with no progress. */
 export function applyStagnation(
   counter: number,
   outcome: Classification,
@@ -289,67 +307,63 @@ export function shouldRequestDiagnosis(
   return stagnation >= threshold && !episodeDiagnosed;
 }
 
-/** True when a previous failure's check now passes, even if the signature moved. */
-export function sameCheckStillFailing(previous: Observation, current: Observation): boolean {
-  const failing = new Set(
-    current.failures.map((failure) => failure.check.toLowerCase()),
-  );
-  return previous.failures.some((failure) => failing.has(failure.check.toLowerCase()));
-}
-
 export interface MergeFacts {
+  state: string;
   expectedHead: string;
   head: string;
   validatedHead: string;
   ciState: ObservationState;
-  checks: CheckResult[];
+  ciApiOk: boolean;
+  authority: CiAuthority;
+  protection: "enforced" | "none" | "unknown";
+  reviewsRequired: boolean | "unknown";
+  reviewDecision: string;
+  approvalCommit: string | null;
   isDraft: boolean;
   mergeable: string;
   mergeStateStatus: string;
-  reviewDecision: string;
-  reviewsRequired: boolean;
-  approvalCommit: string | null;
   documentationRequired: boolean;
-  documentationSatisfied: boolean;
+  documentationAccepted: boolean;
   closingRefsRequired: boolean;
   closingRefsPresent: boolean;
 }
 
-/** Deterministic merge gate. Any unknown value blocks; nothing here guesses. */
+/**
+ * A merge gate that fails closed. Unknown protection, reviews or mergeability
+ * are blockers unless the caller supplied an explicit policy stating there is
+ * nothing to require.
+ */
 export function mergeBlockers(facts: MergeFacts): string[] {
   const blockers: string[] = [];
+  if (facts.state !== "OPEN") blockers.push(`pull-request-not-open:${facts.state}`);
   if (!facts.expectedHead || facts.head !== facts.expectedHead) blockers.push("head-changed");
   if (facts.validatedHead !== facts.expectedHead) blockers.push("ci-head-mismatch");
+  if (!facts.ciApiOk) blockers.push("ci-api-failed");
   if (facts.ciState !== "passing") blockers.push(`ci-${facts.ciState}`);
-  for (const check of facts.checks) {
-    if (!check.required) continue;
-    if (check.bucket === "fail" || check.bucket === "cancel") {
-      blockers.push(`required-check-failed:${check.name}`);
-    }
-    if (check.bucket === "pending") blockers.push(`required-check-pending:${check.name}`);
-    if (check.bucket === "skip") blockers.push(`required-check-skipped:${check.name}`);
-    if (check.bucket === "unknown") blockers.push(`required-check-unknown:${check.name}`);
-  }
-  if (facts.isDraft) blockers.push("pull-request-is-draft");
-  if (facts.mergeable === "CONFLICTING" || facts.mergeStateStatus === "DIRTY") {
-    blockers.push("merge-conflicts");
-  }
-  if (facts.mergeStateStatus === "BEHIND") blockers.push("branch-behind-base");
-  if (facts.mergeStateStatus === "BLOCKED") blockers.push("branch-protection-blocked");
-  if (facts.reviewDecision === "CHANGES_REQUESTED") blockers.push("changes-requested");
-  if (facts.reviewsRequired && facts.reviewDecision !== "APPROVED") {
+  if (!facts.authority.executed) blockers.push("circleci-not-executed");
+  for (const name of facts.authority.missing) blockers.push(`circleci-expected-missing:${name}`);
+  for (const name of facts.authority.failed) blockers.push(`circleci-failed:${name}`);
+  if (facts.protection === "unknown") blockers.push("branch-protection-unknown");
+  if (facts.reviewsRequired === "unknown") blockers.push("review-requirements-unknown");
+  if (facts.reviewsRequired === true && facts.reviewDecision !== "APPROVED") {
     blockers.push("approval-required");
   }
-  if (facts.reviewsRequired && facts.approvalCommit !== facts.expectedHead) {
+  if (facts.reviewsRequired === true && facts.approvalCommit !== facts.expectedHead) {
     blockers.push("approvals-stale");
   }
-  if (facts.documentationRequired && !facts.documentationSatisfied) {
-    blockers.push("documentation-missing");
+  if (facts.reviewDecision === "CHANGES_REQUESTED") blockers.push("changes-requested");
+  if (facts.isDraft) blockers.push("pull-request-is-draft");
+  if (facts.mergeable !== "MERGEABLE") blockers.push(`mergeability-${facts.mergeable.toLowerCase() || "unknown"}`);
+  if (facts.mergeStateStatus !== "CLEAN") {
+    blockers.push(`merge-state-${facts.mergeStateStatus.toLowerCase() || "unknown"}`);
+  }
+  if (facts.documentationRequired && !facts.documentationAccepted) {
+    blockers.push("documentation-not-accepted");
   }
   if (facts.closingRefsRequired && !facts.closingRefsPresent) {
     blockers.push("closing-reference-missing");
   }
-  return blockers;
+  return [...new Set(blockers)];
 }
 
 export function isDocumentationPath(path: string): boolean {
@@ -361,13 +375,6 @@ export function isDocumentationPath(path: string): boolean {
     lower.endsWith("/readme.md") ||
     /(^|\/)(adr|adrs)\//.test(lower)
   );
-}
-
-export function documentationSatisfied(
-  required: boolean,
-  changedFiles: string[],
-): boolean {
-  return !required || changedFiles.some(isDocumentationPath);
 }
 
 const INFRA_PATTERNS = [
@@ -445,10 +452,8 @@ const CANDIDATE = [
   /^\s*FAIL\s+(.{3,180})$/i,
   /^\s*(?:Error|AssertionError|TypeError|ReferenceError|RangeError):\s*(.{3,180})$/i,
   /^\s*error\s+(?:TS\d+|\S+):\s*(.{3,180})$/i,
-  /^\s*(\S+\.(?:ts|tsx|js|jsx|mjs|cjs|md|yml|yaml)):(\d+):\d+\s+-\s+(.{3,180})$/i,
 ];
 
-/** Best-effort failure extraction; never invents a passing result. */
 export function extractFailures(
   check: string,
   output: string,
@@ -462,8 +467,7 @@ export function extractFailures(
     for (const pattern of CANDIDATE) {
       const match = line.match(pattern);
       if (!match) continue;
-      const message = (match[3] ?? match[1] ?? "").trim();
-      if (!message) continue;
+      const message = (match[1] ?? "").trim();
       const signature = normalizeText(message);
       if (!signature || seen.has(signature)) break;
       seen.add(signature);
@@ -483,14 +487,13 @@ export function extractFailures(
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean)
-      .slice(-40)
+      .slice(-20)
       .join(" ");
     if (tail) {
-      const signature = normalizeText(tail, 300);
       evidence.push({
         check,
         kind: kindOf(check, tail),
-        signature,
+        signature: normalizeText(tail, 300),
         message: redactSecrets(tail).slice(0, 400),
         ...ids,
       });
@@ -499,41 +502,109 @@ export function extractFailures(
   return evidence;
 }
 
-export function uniqueFailures(failures: FailureEvidence[]): FailureEvidence[] {
-  const byId = new Map<string, FailureEvidence>();
-  for (const failure of failures) {
-    const id = failureId(failure);
-    if (!byId.has(id)) byId.set(id, failure);
+const FAIL_TEST = /^\s*(?:✖|×|not ok\s+\d+\s*-?)\s+(.+?)(?:\s+\(\d+(?:\.\d+)?\s*(?:ms|s)\))?\s*$/i;
+const PASS_TEST = /^\s*(?:✔|✓|ok\s+\d+\s*-?)\s+(.+?)(?:\s+\(\d+(?:\.\d+)?\s*(?:ms|s)\))?\s*$/i;
+const SKIP_TEST = /^\s*(?:-\s+|#\s*SKIP\s+)(.+?)\s*$/i;
+const TEST_FILE = /((?:^|\/)[\w./-]+\.(?:test|spec)\.(?:[cm]?[jt]sx?|mjs))$/;
+
+/** Parse Node/TAP-style tests from a log without inventing execution. */
+export function extractTests(check: string, output: string): { tests: TestRecord[]; complete: boolean } {
+  const text = redactSecrets(output).replace(ANSI, "");
+  const tests = new Map<string, TestRecord>();
+  let file: string | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    const fileMatch = line.match(TEST_FILE);
+    if (fileMatch && !/^\s*(?:✔|✓|✖|×)/.test(line)) {
+      file = fileMatch[1];
+    }
+    const fail = line.match(FAIL_TEST);
+    const pass = line.match(PASS_TEST);
+    const skip = line.match(SKIP_TEST);
+    const match = fail ?? pass ?? skip;
+    if (!match) continue;
+    const name = match[1].trim();
+    if (!name || name.length < 3) continue;
+    if (/^(tests?|suites?|pass|fail|duration)\b/i.test(name)) continue;
+    const id = testId(file, name);
+    const status = fail ? "fail" : pass ? "pass" : "skip";
+    tests.set(id, { id, name, status, ...(file ? { file } : {}) });
   }
-  return [...byId.values()];
+  const complete =
+    tests.size > 0 &&
+    [...tests.values()].some((test) => test.status !== "skip") &&
+    !/error TS\d+|eslint|prettier|failed to compile|syntaxerror/i.test(text);
+  return { tests: [...tests.values()], complete };
 }
 
-/** Compact, bounded history for an agent brief; never a transcript. */
-export function attemptBriefLine(attempt: {
-  round: number;
-  kind: string;
-  classification: string | null;
-  hypothesis: string | null;
-  changes: string[];
-  beforeFailures: string[];
-  afterFailures: string[];
-  headBefore: string;
-  headAfter: string | null;
-}): string {
-  const before = attempt.beforeFailures.slice(0, 4).join(", ") || "none recorded";
-  const after = attempt.afterFailures.slice(0, 4).join(", ") || "unverified";
-  return [
-    `Attempt ${attempt.round + 1} (${attempt.kind})`,
-    `head ${attempt.headBefore.slice(0, 10)}${attempt.headAfter ? ` -> ${attempt.headAfter.slice(0, 10)}` : ""}`,
-    `hypothesis: ${attempt.hypothesis ?? "(none recorded)"}`,
-    `changes: ${attempt.changes.slice(0, 5).join("; ") || "(none)"}`,
-    `failures before: ${before}`,
-    `failures after: ${after}`,
-    `outcome: ${attempt.classification ?? "pending"}`,
-  ].join("\n");
+export interface LockSnapshot {
+  runId: string;
+  leaseUntil: string;
 }
 
-export function isMeaningfulDiff(files: string[], patch: string): boolean {
-  if (files.length === 0) return false;
-  return patch.trim().length > 0;
+/**
+ * A lease is never taken over automatically. An expired lease owned by another
+ * run is an explicit manual-recovery blocker.
+ */
+export function lockDecision(
+  existing: LockSnapshot | null,
+  runId: string,
+  nowMs: number,
+): { decision: "acquired" | "renew" | "held" | "expired-manual"; holder: string } {
+  if (!existing) return { decision: "acquired", holder: runId };
+  if (existing.runId === runId) return { decision: "renew", holder: runId };
+  return Date.parse(existing.leaseUntil) > nowMs
+    ? { decision: "held", holder: existing.runId }
+    : { decision: "expired-manual", holder: existing.runId };
+}
+
+export function reconcileUpdate(input: {
+  currentHead: string;
+  currentBase: string;
+  prHead: string;
+  prBase: string;
+  remoteHead: string;
+}): "consistent" | "github-lag" | "external-head" | "external-base" {
+  if (input.prBase !== input.currentBase) return "external-base";
+  if (input.prHead === input.currentHead) return "consistent";
+  if (input.remoteHead === input.currentHead) return "github-lag";
+  return "external-head";
+}
+
+export function deliveryOutcome(
+  postState: ObservationState | null,
+  validated: boolean,
+): "merged-validated" | "merged-ci-failed" | "merged-unverified" {
+  if (validated) return "merged-validated";
+  return postState === "failing" ? "merged-ci-failed" : "merged-unverified";
+}
+
+export interface CleanupFacts {
+  prMerged: boolean;
+  prMergeShaMatches: boolean;
+  worktreeOwned: boolean;
+  worktreeClean: boolean;
+  worktreeHead: string;
+  deliveredHead: string;
+  remoteHead: string | null;
+  branchDeletionAuthorized: boolean;
+}
+
+export function cleanupBlockers(facts: CleanupFacts): string[] {
+  const blockers: string[] = [];
+  if (!facts.prMerged) blockers.push("pr-not-merged");
+  if (!facts.prMergeShaMatches) blockers.push("merge-record-mismatch");
+  if (!facts.worktreeOwned) blockers.push("worktree-not-owned");
+  if (!facts.worktreeClean) blockers.push("worktree-dirty");
+  if (facts.worktreeHead !== facts.deliveredHead) blockers.push("worktree-head-changed");
+  if (facts.remoteHead !== null && facts.remoteHead !== facts.deliveredHead) {
+    blockers.push("remote-branch-advanced");
+  }
+  if (facts.branchDeletionAuthorized && facts.remoteHead === null) {
+    blockers.push("remote-branch-missing");
+  }
+  return blockers;
+}
+
+export function canRemoveWorktree(facts: CleanupFacts): boolean {
+  return cleanupBlockers(facts).length === 0;
 }
