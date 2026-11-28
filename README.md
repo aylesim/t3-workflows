@@ -8,6 +8,15 @@ A workflow here is a TypeScript program the T3 Code server runs durably. T3 owns
 retries, persistence and agent sessions; this repository owns the procedures. There is no custom
 workflow engine, no orchestration framework and no prompt-only automation.
 
+> **Personal collection.** These are my personal T3 workflows, used in my own development
+> workflow. They are not a supported product or a general-purpose platform. They are inspired by
+> Matt Pocock's engineering approach and use his
+> [engineering skills](https://github.com/mattpocock/skills), especially `diagnosing-bugs` and
+> `tdd`. The overall approach is inspired by
+> [this r/DeepSeek post](https://www.reddit.com/r/DeepSeek/comments/1xg0ymi/you_guys_asked_about_my_dsv41_flash_1017_orca/):
+> *"You guys asked about my DSV4.1 Flash 1017 + Orca setup. Here's exactly how I'm getting so much
+> done for so cheap."*
+
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 <details>
@@ -461,6 +470,10 @@ scheduler or workflow abstraction layer.
 - [T3 Code](https://t3.codes) and its durable workflow engine.
 - The README structure is adapted from
   [othneildrew/Best-README-Template](https://github.com/othneildrew/Best-README-Template) (MIT).
-- Matt Pocock's engineering skills, used inside agent steps for diagnosis and test-driven work.
+- Matt Pocock's engineering skills, used inside agent steps for diagnosis and test-driven work:
+  [`diagnosing-bugs`](https://github.com/mattpocock/skills) and `tdd`.
+- The r/DeepSeek post
+  [*"You guys asked about my DSV4.1 Flash 1017 + Orca setup"*](https://www.reddit.com/r/DeepSeek/comments/1xg0ymi/you_guys_asked_about_my_dsv41_flash_1017_orca/)
+  for the approach that inspired this collection.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
