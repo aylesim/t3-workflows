@@ -566,14 +566,17 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
 - **Discovery and hot reload:** a new file under `workflows/` became a startable workflow; deleting
   it removed it; title edits were visible without re-linking.
 - **`codebase-analysis`:** a full DeepSeek → GPT → report run completed with a schema-valid result.
-- **`pr-delivery` decision logic:** 32 local tests pass, including provider-neutral CI authority, merge-gate
-  failures, attempt diffs, partial test resolution, lock ownership, cleanup and commit/push recovery.
-- **`pr-delivery` finalization:** post-merge CI verification completed on merged PRs,
-  including two concurrent finalization runs against different PRs while the server stayed
-  responsive.
-- **`pr-delivery` correction loop:** exercised by deterministic tests but not yet by a live failing
-  PR with an agent-produced correction. Do not treat the loop as production-validated until that run
-  exists.
+- **`pr-prepare` / `pr-merge` decision logic:** 32 local tests pass, including provider-neutral CI
+  authority, merge-gate failures, attempt diffs, partial test resolution, lock ownership, cleanup and
+  commit/push recovery.
+- **Workflow discovery and composition:** `pr-prepare`, `pr-merge` and `pr-delivery` are all
+  registered. `pr-delivery` invoked `pr-prepare` as a child run and returned its blockers; `pr-merge`
+  also ran independently. These were blocked-path runtime probes, not a real merge.
+- **Finalization path:** post-merge CI verification and concurrent finalizations were validated on
+  merged PRs in the earlier implementation; the refactored `pr-merge` reuses that code but has not
+  been exercised through a live successful merge.
+- **Correction loop:** exercised by deterministic tests but not yet by a live failing PR with an
+  agent-produced correction. Do not treat it as production-validated until that run exists.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
