@@ -230,3 +230,18 @@ installed `app.asar`, in addition to the official authoring skill:
   contain the `circleci run get <run-id>` command, and the target URL contains workflow and job ids.
 - A provider with no log or retry identifier is reported as an explicit limitation, not as a
   successful retry.
+
+### OpenCode tool execution in workflow threads (2026-11-28)
+
+- With `runtimeMode: "auto"`, a fresh `interactionMode: "plan"` thread generated text and shell tool
+  calls immediately (`firstToken` within ~2 s, ~21k input tokens), but the `shell` calls remained
+  `executed: false` for the full 15-minute agent timeout. A `skill` tool call in another workflow
+  thread did execute, so model generation and the provider session were alive.
+- Re-running the same issue with `runtimeMode: "full-access"` executed the first `shell` call within
+  a second. DeepSeek completed the assessment in 103 s; GPT-6.2 Sol (through the OpenCode provider)
+  completed in 74 s.
+- `auto` is therefore not sufficient for workflows whose read-only investigation requires shell
+  tools in this installed build. Use `full-access` with plan mode plus an explicit read-only brief,
+  or avoid shell in the brief and rely on read-only tools.
+- The `codex` provider instance is enabled in settings but a `gpt-6.2-sol` assessment turn failed
+  before producing a session; GPT-6.2 Sol High via `opencode` succeeded.
