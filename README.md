@@ -279,9 +279,11 @@ workflows/                    T3 workflow definitions (loaded by T3)
   pr-delivery.ts              CI-provider-neutral PR delivery (version 3)
   pr-delivery/
     logic.ts                  pure progress, merge-gate and cleanup decisions
+    ci.ts                     provider adapters and normalized check observations
     git.ts                    async Git/process integration
 tests/
-  pr-delivery.test.ts         Node tests for the pure logic and Git boundaries
+  pr-delivery.test.ts         Node tests for pure logic and Git boundaries
+  pr-delivery.ci.test.ts      provider-neutral verification tests
 archive/                      definitions and history T3 must not load
 docs/
   pr-delivery.md              inputs, memory, policy, limitations
