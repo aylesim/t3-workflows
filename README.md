@@ -81,7 +81,7 @@ The result is automation that can be inspected, tested and replayed like softwar
 | Workflow | Purpose | Models | Writes |
 | --- | --- | --- | --- |
 | [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation that passes structured evidence from one model to another. | DeepSeek → GPT | No |
-| [`pr-delivery`](workflows/pr-delivery.ts) | CircleCI-driven pull-request delivery: corrections, progress detection, merge gate and post-merge finalization. | DeepSeek, optional GPT | Yes, only in an isolated worktree |
+| [`pr-delivery`](workflows/pr-delivery-v3.ts) | CI-provider-neutral pull-request delivery: corrections, progress detection, merge gate and post-merge finalization. | DeepSeek, optional GPT | Yes, only in an isolated worktree |
 
 Both workflows accept the target project as payload. Repository and branch come from the input;
 model ids are configuration data, not branching logic.
@@ -126,10 +126,10 @@ writes to the target repository.
 %%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
 flowchart TD
   S([Start]) --> I[1 · Initialize]
-  I --> C[2 · Check CircleCI]
+  I --> C[2 · Check CI]
   C -->|code failure| X[3 · Diagnose + correct]
   X --> C
-  C -->|pending| W[Wait for CircleCI] --> C
+  C -->|pending| W[Wait for CI] --> C
   C -->|infrastructure failure| T[Retry CI] --> C
   C -->|all checks pass| G[4 · Check merge readiness]
   G --> F[5 · Finalize delivery]
@@ -149,7 +149,7 @@ flowchart TD
 | Phase | What happens |
 | --- | --- |
 | **Initialize** | Acquire the PR lease, read the PR, prepare the worktree, load memory and resolve skills. |
-| **Inspect CircleCI** | Read the exact head, wait for pending results, retry infrastructure failures. |
+| **Inspect CI** | Read the exact head from GitHub check runs and commit statuses, wait for pending results, retry infrastructure failures through the provider adapter. |
 | **Correct** | Classify progress, optionally diagnose, run a fresh DeepSeek session, diff and push. |
 | **Merge gate** | Revalidate checks, reviews, mergeability, documentation and closing references. |
 | **Finalize** | Confirm the merge, verify the merge commit, reconcile issues and clean up safely. |
@@ -159,7 +159,7 @@ flowchart TD
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
 flowchart TD
-  S([New round]) --> I[Check exact PR head in CircleCI]
+  S([New round]) --> I[Check exact PR head in CI]
   I -->|still running| W[Wait for result] --> L((Check again))
   I -->|infrastructure error| R[Retry CI within limit] --> L
   I -->|all required checks pass| M[Continue to merge gate]
@@ -204,7 +204,7 @@ flowchart TD
   V -->|head changed| X
   V -->|head matches| M[Merge using expected SHA]
   M --> C[Confirm GitHub merged state]
-  C --> P[Verify CircleCI on merge commit]
+  C --> P[Verify CI on merge commit]
   P --> I[Reconcile issues + safe cleanup]
   I --> D([Report delivery status])
   classDef gate fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
@@ -260,7 +260,7 @@ infrastructure retries and provider-availability failures do not increment the s
 | Layer | Responsibility |
 | --- | --- |
 | **T3 Workflow Engine** | Executes the body, journals every named primitive, replays after a wake or restart, pauses failed runs. |
-| **Deterministic steps** | Git, GitHub, CircleCI, filesystem inspection, report assembly, merge gating, cleanup. No model involved. |
+| **Deterministic steps** | Git, GitHub checks/statuses, filesystem inspection, report assembly, merge gating, cleanup. No model involved. |
 | **Agent steps** | Ordinary T3 threads with a self-contained brief and an optional structured return schema. Every invocation starts a fresh session. |
 | **Model policy** | `{ instanceId, model, options? }` supplied as data. Callers can override it per run. |
 | **Persistent memory** | `T3.store` key-value records namespaced by repository and PR. No external database, RAG system or custom memory service. |
@@ -276,7 +276,8 @@ correction receives a compact representation of the attempt history instead of a
 ```text
 workflows/                    T3 workflow definitions (loaded by T3)
   codebase-analysis.ts        read-only DeepSeek -> GPT investigation
-  pr-delivery.ts              CircleCI-driven PR delivery (version 2)
+  pr-delivery-v3.ts           CI-provider-neutral PR delivery (version 3)
+  pr-delivery.ts              version 2, retained while its active run needs it
   pr-delivery/
     logic.ts                  pure progress, merge-gate and cleanup decisions
     git.ts                    async Git/process integration
@@ -305,8 +306,9 @@ dot-files and folders are ignored by the loader.
   - `pr-delivery` requires a correction model, for example `opencode`.
 - **A registered T3 project** for the target repository. Agent steps accept a project id or an
   absolute folder, but a local folder must already be registered.
-- For `pr-delivery`: an authenticated **`gh`** CLI and CircleCI access (`CIRCLE_TOKEN` in the
-  server environment or `~/.circleci/api-token`).
+- For `pr-delivery`: an authenticated **`gh`** CLI. GitHub Actions logs and retries use `gh`.
+  CircleCI logs and retries additionally need `CIRCLE_TOKEN` in the server environment or
+  `~/.circleci/api-token`.
 - **Node 22** for the local tests.
 
 ### Connect the repository to T3
@@ -387,7 +389,7 @@ t3 workflow start codebase-analysis \
 Takes an **existing** pull request to a verified, mergeable state and, when authorized, merges it
 and finalizes the delivery.
 
-- **CircleCI is authoritative.** The workflow never runs the target project's test suite locally.
+- **The configured CI checks are authoritative.** Observations come from GitHub check runs and commit statuses; the workflow never runs the target project's test suite locally.
 - **Exact head.** CI evidence is read for the current PR head; merge uses `--match-head-commit`.
 - **Fresh sessions.** Every correction and diagnosis starts a new T3 thread.
 - **Persistent memory.** Attempts, hypotheses, changes, verified CI outcomes and availability
@@ -395,6 +397,18 @@ and finalizes the delivery.
 - **Deterministic policy.** Progress, stagnation, merge eligibility and cleanup are decided in
   TypeScript, not by a model.
 - **Safe by default.** Automatic merging is off unless `merge.authorized` is `true`.
+
+Provider-specific work is isolated behind adapters:
+
+| Provider | Observation source | Failure logs | Infrastructure retry |
+| --- | --- | --- | --- |
+| GitHub Actions | GitHub check runs | `gh run view --log-failed` | `gh run rerun --failed` |
+| CircleCI | GitHub commit status / check | `circleci run get` / job output | `circleci workflow rerun --from-failed` |
+| Other commit statuses | GitHub commit status | description only | not supported; reported explicitly |
+
+All providers are normalized into one observation model. A required check must be observed on the
+exact head and pass; a synthetic PR merge commit is accepted for GitHub Actions only when its second
+parent is the head and its base is current.
 
 Minimal invocation:
 
@@ -410,6 +424,8 @@ t3 workflow start pr-delivery \
     },
     "verification":{
       "require":["ci/circleci: check"],
+      "providers":["circleci","github-actions"],
+      "includeMergeRef":true,
       "branchProtection":"none",
       "reviewsRequired":false
     },
@@ -418,10 +434,13 @@ t3 workflow start pr-delivery \
   --key "pr-delivery/owner-repo-123-20261128"
 ```
 
-`verification.require` names the CircleCI checks that must execute and pass. `branchProtection:
-"none"` plus `reviewsRequired` is the explicit policy for repositories whose protection API is not
-available, such as free private repositories. Without that policy, unknown requirements block merge
-eligibility instead of being treated as absent.
+`verification.require` names the checks that must execute and pass, regardless of which provider
+reports them. `verification.providers` optionally limits observation to selected providers
+(`github-actions`, `circleci`, `github-status`, `other`). `includeMergeRef` (default `true`) lets
+GitHub Actions checks on the synthetic PR merge commit count when its second parent is the PR head.
+`branchProtection: "none"` plus `reviewsRequired` is the explicit policy for repositories whose
+protection API is not available, such as free private repositories. Without that policy, unknown
+requirements block merge eligibility instead of being treated as absent.
 
 Full inputs, memory keys, merge gates, failure classification, cleanup rules and limitations are in
 [`docs/pr-delivery.md`](docs/pr-delivery.md).
@@ -433,7 +452,7 @@ Full inputs, memory keys, merge gates, failure classification, cleanup rules and
 Run the local decision tests:
 
 ```sh
-node --test --experimental-strip-types tests/pr-delivery.test.ts
+node --test --experimental-strip-types tests/pr-delivery.test.ts tests/pr-delivery.v3.test.ts
 ```
 
 The tests use temporary disposable Git repositories for diff, fingerprint, worktree-identity and
@@ -478,7 +497,7 @@ journal-compatible version number.
 - **No post-merge side effects.** The workflow does not deploy, migrate, publish, regenerate reports
   or update roadmaps.
 
-A merged PR is not reported as fully validated unless CircleCI passes on the **merge commit**.
+A merged PR is not reported as fully validated unless the configured CI checks pass on the **merge commit**.
 Post-merge CI failure or an unverifiable integrated commit is reported explicitly.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -490,9 +509,9 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
 - **Discovery and hot reload:** a new file under `workflows/` became a startable workflow; deleting
   it removed it; title edits were visible without re-linking.
 - **`codebase-analysis`:** a full DeepSeek → GPT → report run completed with a schema-valid result.
-- **`pr-delivery` decision logic:** 21 local tests pass, including CircleCI authority, merge-gate
+- **`pr-delivery` decision logic:** 32 local tests pass, including provider-neutral CI authority, merge-gate
   failures, attempt diffs, partial test resolution, lock ownership, cleanup and commit/push recovery.
-- **`pr-delivery` finalization:** post-merge CircleCI verification completed on merged PRs,
+- **`pr-delivery` finalization:** post-merge CI verification completed on merged PRs,
   including two concurrent finalization runs against different PRs while the server stayed
   responsive.
 - **`pr-delivery` correction loop:** exercised by deterministic tests but not yet by a live failing
@@ -503,7 +522,9 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
 
 ## Limitations
 
-- **GitHub only** for issue/PR integration (`gh`); **CircleCI only** as the authoritative CI.
+- **GitHub only** for issue/PR integration (`gh`). CI observations come from GitHub check runs and
+  commit statuses; GitHub Actions and CircleCI have log/retry adapters, other providers are
+  read-only.
 - **Fork PRs are blocked.** The workflow pushes the head branch to `origin`, which is correct only
   for same-repository branches.
 - **Skill loading is agent-reported.** T3 exposes no provider skill event. Skill availability is

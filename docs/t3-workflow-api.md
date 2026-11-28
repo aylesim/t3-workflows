@@ -214,3 +214,19 @@ installed `app.asar`, in addition to the official authoring skill:
   `{ registered: true }`.
 - **A v2 schema can be changed after its runs end, but not while one is unfinished.** Completed v2
   runs do not prevent editing the same `(name, version)`; an active one does.
+
+### Provider-neutral checks in `pr-delivery` v3 (2026-11-28)
+
+- GitHub check runs expose `app.slug` (`github-actions`, `circleci`) and `details_url`; commit
+  statuses expose `context`, `target_url`, `state` and `updated_at`. Both normalize to the same
+  `{ name, bucket, provider, executionCommit, viaMerge, stale }` model.
+- GitHub Actions `pull_request` workflows may run on the synthetic merge commit. Read it from
+  `GET /repos/{owner}/{repo}/git/ref/pull/{number}/merge`; accept its checks only when
+  `parents[1]` is the PR head. If `parents[0]` is not the current base tip, mark them stale.
+- GitHub Actions failure logs: `gh run view <run-id> --repo <repo> --log-failed`. Retry:
+  `gh run rerun <run-id> --repo <repo> --failed`. Run/job ids come from the check `details_url`
+  (`/actions/runs/<run-id>/job/<job-id>`).
+- CircleCI still reports legacy commit statuses on some repositories; its status description can
+  contain the `circleci run get <run-id>` command, and the target URL contains workflow and job ids.
+- A provider with no log or retry identifier is reported as an explicit limitation, not as a
+  successful retry.

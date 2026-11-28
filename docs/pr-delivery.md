@@ -4,18 +4,21 @@
 authorized, merges it and finalizes the delivery. It is the first production-oriented workflow in
 this repository.
 
-- Procedure: `workflows/pr-delivery.ts`, version `2`
-- Decision logic: `workflows/pr-delivery/logic.ts`
+- Procedure: `workflows/pr-delivery-v3.ts`, version `3`
+- Decision logic: `workflows/pr-delivery/v3-logic.ts`
+- Provider adapters: `workflows/pr-delivery/v3-ci.ts`
 - Git/process integration: `workflows/pr-delivery/git.ts`
-- Tests: `tests/pr-delivery.test.ts`
+- Tests: `tests/pr-delivery.test.ts`, `tests/pr-delivery.v3.test.ts`
 
 Version 1 was retired after its last run ended blocked with no active, paused or awaiting-recovery
 run. Its store state and final run record are preserved in
-`archive/pr-delivery-v1-history.json`. The v1 definition and tests were removed; version 2 keeps its
-number so completed journals remain valid.
+`archive/pr-delivery-v1-history.json`. Version 2 remains loadable only while its active journal
+needs it; version 3 is the current definition.
 
-CircleCI is the authoritative test environment. The workflow never runs the target project's test
-suite locally and never treats missing, pending, skipped, neutral or stale evidence as success.
+Configured CI checks are authoritative. Observations are normalized from GitHub check runs and
+commit statuses; GitHub Actions and CircleCI provide log/retry adapters, and other providers are
+read-only. The workflow never runs the target project's test suite locally and never treats
+missing, pending, skipped, neutral or stale evidence as success.
 
 ## Inputs
 
@@ -40,7 +43,9 @@ suite locally and never treats missing, pending, skipped, neutral or stale evide
   "acceptanceCriteria": ["The caller's acceptance decision"],
   "issues": [{ "url": "https://github.com/owner/repo/issues/42", "completes": true }],
   "verification": {
-    "require": ["ci/circleci: check"],
+    "require": ["ci/circleci: check", "test"],
+    "providers": ["circleci", "github-actions"],
+    "includeMergeRef": true,
     "branchProtection": "none",
     "reviewsRequired": false
   },
@@ -76,7 +81,9 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
 | `worktree` | Optional existing isolated worktree to adopt. It must be clean, on the PR head branch (or detached at the exact head), and at the PR head. Without it, a detached worktree is created at `<main-worktree>-pr-<number>`; an existing path is never overwritten. |
 | `models.correction` | Fresh-session coding model. Required; there is no default model id in the workflow. |
 | `models.diagnosis` | Optional specialist model. When absent or unavailable, the workflow continues with DeepSeek. |
-| `verification.require` | Explicit CircleCI check identities that must execute and pass, for example `["ci/circleci: check"]`. When omitted, every observed CircleCI check is authoritative. A CircleCI failure always blocks, even if GitHub does not mark it required. |
+| `verification.require` | Explicit check identities that must execute and pass, regardless of provider, for example `["ci/circleci: check", "test"]`. When omitted, every observed check is authoritative. Any observed failure blocks, even if GitHub does not mark it required. |
+| `verification.providers` | Optional filter: `github-actions`, `circleci`, `github-status`, `other`. |
+| `verification.includeMergeRef` | Accept GitHub Actions checks on the synthetic PR merge commit when its second parent is the PR head and its base is current. Default `true`. |
 | `verification.branchProtection` | `"enforced"` or `"none"`. Supply `"none"` on repositories whose protection API is unavailable (for example free private repos). When omitted and the API fails, protection is `unknown` and merge eligibility is blocked. |
 | `verification.reviewsRequired` | Explicit review policy when GitHub cannot expose it. |
 | `cleanup.removeWorktree` | Remove a workflow-created worktree after a confirmed merge. Default `true`. |
@@ -87,20 +94,20 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
 | `issues[].completes` | The caller's decision that this PR completes the issue. The workflow never infers semantic completion from green CI. |
 | `merge.authorized` | Automatic merging is **off** unless this is `true`. |
 | `stagnationThreshold` | Consecutive meaningful corrections with no observable progress before escalation. Default `2`. |
-| `cleanup.removeWorktree` | Remove the worktree after confirmed integration. Default `true`; only a clean, integrated, non-advanced worktree is removed. |
-| `cleanup.deleteRemoteBranch` | Delete the remote branch after integration. Default `false`. |
 | `comment.onIssues` | Post one delivery summary per issue. Default `false`. |
 
 ## Prerequisites
 
 - T3 Code with **Settings → Labs → Workflows** enabled.
 - `gh` authenticated for the repository.
-- CircleCI access: `CIRCLE_TOKEN` in the server environment or `~/.circleci/api-token`. Without a
-  token the workflow can read check names and statuses but records failure evidence as partial.
+- GitHub Actions access through the authenticated `gh` CLI. CircleCI logs and retries need
+  `CIRCLE_TOKEN` in the server environment or `~/.circleci/api-token`; without it, CircleCI
+  evidence is partial and retry is reported as unsupported.
 - The worktree registered as a T3 project. The workflow attempts registration asynchronously after
   creating a worktree; an already registered path works even when the CLI call is unconfirmed.
-- `.circleci/config.yml` in the repository. Its job names are recorded as evidence. The workflow
-  still requires an actual CircleCI status on the commit; a local config alone is not success.
+- CI configuration files are recorded as evidence: `.circleci/config.yml` and
+  `.github/workflows/*.yml`. A local config alone is never success; each required check must be
+  observed on the exact commit.
 
 ## Procedure
 
@@ -120,13 +127,13 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
 5. **Load memory.** Read the versioned state record and attempt records. The PR lock is a separate
    version-independent key (`pr-delivery/locks/<repo>#<n>`) so a future workflow version cannot
    acquire a conflicting lock.
-6. **Inspect CircleCI for the exact head.** Read commit statuses, check runs and protection facts.
-   Require the exact commit metadata; stale statuses are marked unknown. An explicit `require`
-   policy names the authoritative checks. Neutral, skipped, cancelled, pending, unknown and absent
-   results are not execution success.
+6. **Inspect CI for the exact head.** Read GitHub check runs and commit statuses, plus the synthetic
+   PR merge ref when enabled. Require exact-commit metadata; stale results are marked unknown. An
+   explicit `require` policy names the authoritative checks. Neutral, skipped, cancelled, pending,
+   unknown and absent results are not execution success.
 7. **Wait or diagnose.** Pending/unknown/none waits with durable `sleep` until the CI deadline.
-   Infrastructure failures rerun the CircleCI workflow a bounded number of times without an LLM; a
-   failed retry blocks instead of falling through to a code correction.
+   Infrastructure failures rerun the provider workflow through its adapter a bounded number of times
+   without an LLM; an unsupported retry or failed retry blocks instead of falling through to code.
 8. **Correct.** A fresh agent session receives the objective, compact memory, current CI evidence
    and resolved skill paths. The workflow inspects the **attempt diff** (tracked, untracked and
    deleted files, full-content SHA-256 fingerprint, no index mutation), records a pending attempt,
@@ -138,17 +145,33 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
     session runs `diagnosing-bugs`; its recommendation goes to the next DeepSeek session. If it is
     unavailable, the failure is persisted with a configurable cooldown and DeepSeek continues with a
     reconsideration brief.
-11. **Verify merge eligibility.** Exact head, authoritative CircleCI execution, required checks,
+11. **Verify merge eligibility.** Exact head, authoritative CI execution, required checks,
     protection/review policy, draft state, conflicts, mergeability, merge state, approvals for the
     current commit, accepted documentation obligations and closing references.
 12. **Merge only when authorized.** Re-read the complete gate immediately before merging and pass
     `--match-head-commit <sha>` to `gh pr merge`. No force, no protection bypass, no `--admin`.
     Success requires a merged PR, a merge commit and a merge time confirmed by GitHub.
-13. **Finalize.** Wait for CircleCI on the **merge commit**, reconcile issues, optionally comment,
+13. **Finalize.** Wait for the configured CI checks on the **merge commit**, reconcile issues, optionally comment,
     and remove only a clean, workflow-owned, integrated worktree. Remote deletion happens only as
     part of the authorized merge (`--delete-branch`), never by an unconditional follow-up command.
 
+## Provider adapters
+
+The decision layer sees one model: `{ name, bucket, provider, executionCommit, viaMerge, stale }`.
+Provider-specific code is confined to `workflows/pr-delivery/v3-ci.ts`.
+
+| Provider | Observation | Logs | Retry | Notes |
+| --- | --- | --- | --- | --- |
+| GitHub Actions | check runs (head or synthetic merge ref) | `gh run view --log-failed` | `gh run rerun --failed` | merge-ref checks require the head as second parent and the current base |
+| CircleCI | commit status or check run | `circleci run get --failure-report` / job output | `circleci workflow rerun --from-failed` | preserved from v2 |
+| Other statuses | commit status | description only | unsupported | reported as a limitation, never assumed successful |
+
+Every configured required check must be observed for the exact head and pass. A failed check blocks
+even when GitHub does not mark it required. A provider without log or retry support returns an
+explicit limitation instead of success.
+
 ## Persistent memory
+
 
 Keys:
 
@@ -158,7 +181,8 @@ pr-delivery/v2/<owner>/<repo>#<number>/attempts/<attempt-id>
 pr-delivery/locks/<owner>/<repo>#<number>
 ```
 
-The state record holds consecutive stagnation, the episode-diagnosed flag, the last verified
+Version 3 deliberately reuses the v2 memory namespace so existing attempt history remains
+readable; new observation fields are optional when decoding. The state record holds consecutive stagnation, the episode-diagnosed flag, the last verified
 observation, the remembered worktree, persisted availability failures and the GPT cooldown. The PR
 lock is a separate, version-independent key so a future workflow version cannot acquire a
 conflicting lock. Version 1's final state and run result are preserved in
@@ -183,11 +207,11 @@ independently.
 
 ## Decision policy
 
-Progress is decided in TypeScript (`workflows/pr-delivery/logic.ts`), not by a model. When both
+Progress is decided in TypeScript (`workflows/pr-delivery/v3-logic.ts`), not by a model. When both
 observations have reliable, complete test logs, the comparison uses stable test identities
 (`file::test name`); otherwise it falls back to check-level identities:
 
-- **resolved** — the authoritative CircleCI checks executed and passed.
+- **resolved** — the authoritative CI checks executed and passed.
 - **progress** — previously observed failures disappear (at test level when comparable, otherwise
   at check level), with no new comparable failures.
 - **no observable progress** — the same failure identities persist after a meaningful correction.
@@ -207,7 +231,7 @@ stagnate.
 The workflow blocks unless all of these hold:
 
 - the validated CI observation is for the current PR head;
-- every expected CircleCI check executed and passed, even if GitHub does not mark it required;
+- every expected CI check executed and passed, even if GitHub does not mark it required;
 - every required check passed and none is pending, skipped, neutral, cancelled, stale or unknown;
 - the CI API and exact-commit metadata were readable;
 - protection and review requirements are known (or explicitly disabled by caller policy);
@@ -223,7 +247,7 @@ requirement returns `blocked` with the unmet conditions.
 
 ## Post-merge
 
-A merged PR is not reported as fully validated unless CircleCI passes on the **merge commit**.
+A merged PR is not reported as fully validated unless the configured CI checks pass on the **merge commit**.
 The result distinguishes `merged-validated`, `merged-ci-failed`, `merged-unverified`, `ready`,
 `blocked` and `budget-exhausted`. The workflow does not revert, push to `main`, deploy, migrate or
 publish anything. Issue reconciliation preserves partially completed issues; issue comments are
@@ -234,7 +258,9 @@ Remote branch deletion happens only through the authorized merge (`--delete-bran
 
 ## Limitations
 
-- GitHub is the only host currently implemented (`gh`); CircleCI the only CI provider.
+- GitHub is the only host currently implemented (`gh`). Check observations come from GitHub check
+  runs and commit statuses; GitHub Actions and CircleCI have log/retry adapters, other providers do
+  not.
 - Pull requests from forks are blocked: the workflow pushes the head branch to `origin`, which is
   correct only for same-repository branches.
 - Branch-protection APIs return 403 on free private repositories. Callers must then supply
@@ -275,7 +301,7 @@ the same run.
 ## Tests
 
 ```sh
-node --test --experimental-strip-types tests/pr-delivery.test.ts
+node --test --experimental-strip-types tests/pr-delivery.test.ts tests/pr-delivery.v3.test.ts
 ```
 
 The test file covers the deterministic decision surface: successful CI, progressive resolution,
