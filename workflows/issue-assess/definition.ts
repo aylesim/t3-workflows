@@ -12,8 +12,8 @@ import {
   isAssessmentStale,
   routeLabels,
   type Outcome,
-} from "./issue-assess/assess-v7.ts";
-import { gatherContext } from "./issue-assess/context-v7.ts";
+} from "./assess-v7.ts";
+import { gatherContext } from "./context-v7.ts";
 
 const { workflow, step, agent, title, tags, subject, runs } = T3;
 
@@ -493,9 +493,7 @@ function strongerBrief(input: {
   ].join("\n");
 }
 
-export default workflow(
-  "issue-assess",
-  { version: 7, payload: Payload, returns: ResultSchema },
+const bodyFor = (ignoreAnalysisRuns: boolean) =>
   Effect.fn(function* (payload, run) {
     yield* title(`Assess issue #${payload.issue}: ${payload.repository}`);
     yield* tags(["issue-assess"]);
@@ -536,7 +534,12 @@ export default workflow(
     }, Effect.gen(function* () {
       const rows = yield* runs({ subject: context.issue.url });
       return rows
-        .filter((candidate: any) => candidate.id !== run.id && ["running", "waiting", "paused"].includes(candidate.status))
+        .filter(
+          (candidate: any) =>
+            candidate.id !== run.id &&
+            ["running", "waiting", "paused"].includes(candidate.status) &&
+            !(ignoreAnalysisRuns && ["issue-assess", "issue-decompose"].includes(candidate.workflow)),
+        )
         .map((candidate: any) => ({
           id: candidate.id,
           workflow: candidate.workflow,
@@ -828,8 +831,8 @@ export default workflow(
       },
       sourceLinks: context.links,
     };
-  }),
-);
+  });
+
 
 function makeFailure(payload: any, message: string, assessedAt: string): any {
   return {
@@ -889,3 +892,18 @@ function makeFailure(payload: any, message: string, assessedAt: string): any {
     sourceLinks: [],
   };
 }
+
+export const assessWorkflowV7 = workflow(
+  "issue-assess",
+  { version: 7, payload: Payload, returns: ResultSchema },
+  bodyFor(false),
+);
+
+export const assessWorkflowV8 = workflow(
+  "issue-assess",
+  { version: 8, payload: Payload, returns: ResultSchema },
+  bodyFor(true),
+);
+
+export const assessWorkflows = [assessWorkflowV7, assessWorkflowV8];
+export default assessWorkflows;

@@ -4,7 +4,7 @@
 
 [![T3 Code workflows](https://img.shields.io/badge/T3_Code-durable_workflows-8b5cf6?style=flat-square)](https://t3.codes)
 [![TypeScript](https://img.shields.io/badge/TypeScript-workflows-3178c6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Workflow count](https://img.shields.io/badge/workflows-2-22c55e?style=flat-square)](#what-is-in-the-box)
+[![Workflow count](https://img.shields.io/badge/workflows-3-22c55e?style=flat-square)](#what-is-in-the-box)
 [![GitHub stars](https://img.shields.io/github/stars/aylesim/t3-workflows?style=flat-square&logo=github)](https://github.com/aylesim/t3-workflows/stargazers)
 
 A personal collection of executable software engineering workflows for T3 Code.
@@ -33,6 +33,7 @@ No custom orchestration engine. No external memory service. No prompt-only autom
       <ul>
         <li><a href="#codebase-analysis-graph">codebase-analysis</a></li>
         <li><a href="#issue-assess-graph">issue-assess</a></li>
+        <li><a href="#issue-decompose-graph">issue-decompose</a></li>
         <li><a href="#pr-prepare-at-a-glance">pr-prepare</a></li>
         <li><a href="#pr-merge-graph">pr-merge</a></li>
         <li><a href="#pr-delivery-composition">pr-delivery</a></li>
@@ -52,6 +53,7 @@ No custom orchestration engine. No external memory service. No prompt-only autom
       <ul>
         <li><a href="#codebase-analysis">codebase-analysis</a></li>
         <li><a href="#issue-assess">issue-assess</a></li>
+        <li><a href="#issue-decompose">issue-decompose</a></li>
         <li><a href="#pr-prepare">pr-prepare</a></li>
         <li><a href="#pr-merge">pr-merge</a></li>
         <li><a href="#pr-delivery">pr-delivery</a></li>
@@ -87,7 +89,8 @@ The result is automation that can be inspected, tested and replayed like softwar
 | Workflow | Purpose | Models | Writes |
 | --- | --- | --- | --- |
 | [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation that passes structured evidence from one model to another. | DeepSeek → GPT | No |
-| [`issue-assess`](workflows/issue-assess-v7.ts) | Read-only assessment of issue readiness, relevance, dependencies, granularity and criterion-level completion. | DeepSeek, optional GPT | No |
+| [`issue-assess`](workflows/issue-assess-v8.ts) | Read-only assessment of issue readiness, relevance, dependencies, granularity and criterion-level completion. | DeepSeek, optional GPT | No |
+| [`issue-decompose`](workflows/issue-decompose.ts) | Turn an oversized issue into validated, native GitHub sub-issues with dependency edges. | DeepSeek, optional GPT | GitHub issues |
 | [`pr-prepare`](workflows/pr-delivery.ts) | Bring a PR to a verified, merge-ready state. Never merges. | DeepSeek, optional GPT | Worktree only |
 | [`pr-merge`](workflows/pr-delivery.ts) | Deterministically merge a ready PR and verify the integrated commit. No model. | None | GitHub |
 | [`pr-delivery`](workflows/pr-delivery.ts) | Thin composition: `pr-prepare` then `pr-merge`. | DeepSeek, optional GPT | Via children |
@@ -147,6 +150,28 @@ flowchart TD
 
 `issue-assess` never writes to GitHub or the repository, never creates a worktree, and never runs
 target-project checks.
+
+### issue-decompose graph
+
+```mermaid
+flowchart TD
+  S([Start]) --> C[Read issue, sub-issues, decisions]
+  C --> K{Assessment fresh?}
+  K -->|no| A[Invoke issue-assess]
+  K -->|yes| G[Guard: Wayfinder / rejects / completed]
+  A --> G
+  G --> D[DeepSeek vertical slices<br/>+ to-tickets method]
+  D --> V{Deterministic validation}
+  V -->|errors| R[One bounded revision] --> V
+  V -->|ok| P[Optional GPT review]
+  P --> L[Lease + parent revalidation]
+  L --> I[Create / reuse sub-issues<br/>native parent + blocked-by]
+  I --> X[Verify relationships]
+  X --> O([Typed result])
+```
+
+`issue-decompose` only proposes in the model step. GitHub mutations are deterministic, journaled and
+idempotent. A preview mode runs the full decomposition without publishing.
 
 ### pr-prepare at a glance
 
@@ -315,10 +340,16 @@ correction receives a compact representation of the attempt history instead of a
 ```text
 workflows/                    T3 workflow definitions (loaded by T3)
   codebase-analysis.ts        read-only DeepSeek -> GPT investigation
-  issue-assess-v7.ts          read-only issue readiness assessment (version 7)
+  issue-assess-v8.ts          read-only issue readiness assessment (v7 and v8)
   issue-assess/
+    definition.ts             shared v7/v8 body and schemas
     assess-v7.ts              pure routing, extraction, dimensions and outcome logic
     context-v7.ts             read-only GitHub/docs context gathering
+  issue-decompose.ts          oversized issue -> native GitHub sub-issues
+  issue-decompose/
+    decompose-core.ts         coverage, dependency, label and publication logic
+    context.ts                read-only parent/sub-issue/decision/capability context
+    github.ts                 deterministic issue creation and relationship mutations
   pr-delivery.ts              three definitions: pr-prepare, pr-merge, pr-delivery
   pr-delivery/
     engine-logic.ts           pure progress, merge-gate and cleanup decisions
@@ -326,11 +357,13 @@ workflows/                    T3 workflow definitions (loaded by T3)
     engine-git.ts             async Git/process integration
 tests/
   issue-assess.test.ts        issue routing and staleness tests
+  issue-decompose.test.ts     decomposition coverage, graph and publication tests
   pr-delivery.test.ts         Node tests for pure logic and Git boundaries
   pr-delivery.ci.test.ts      provider-neutral verification tests
 archive/                      definitions and history T3 must not load
 docs/
   issue-assess.md             assessment inputs, context, outcomes, limitations
+  issue-decompose.md          decomposition contract, validation, publication and recovery
   pr-delivery.md              inputs, memory, policy, limitations
   t3-workflow-api.md          verified notes for the installed T3 build
 AGENTS.md                     rules for agents changing this repository
@@ -471,6 +504,38 @@ medium. The result includes the assessed base SHA and issue revision so downstre
 reject stale assessments. Details, dimensions and outcome precedence are in
 [`docs/issue-assess.md`](docs/issue-assess.md).
 
+### issue-decompose
+
+Turns an oversized implementation issue into smaller GitHub sub-issues. It reads the parent, its
+native sub-issues and blockers, the relevant ADRs/glossary and the assessment; invokes `issue-assess`
+as a native child when no fresh assessment is supplied; drafts vertical slices with the installed
+`to-tickets` methodology; validates coverage, dependencies and duplicates deterministically; and
+publishes only the validated batch.
+
+```sh
+t3 workflow start issue-decompose \
+  --input '{
+    "project":"/absolute/path/to/registered/project",
+    "repository":"owner/repo",
+    "issue":143,
+    "models":{
+      "decomposition":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"},
+      "stronger":{"instanceId":"opencode","model":"openai/gpt-6.2-sol","options":[{"id":"reasoningEffort","value":"high"}]}
+    },
+    "publication":{"mode":"preview"}
+  }' \
+  --key "issue-decompose/owner-repo-143-20261129"
+```
+
+`publication.mode` is `publish` by default; `preview` runs the full decomposition and validation
+without creating anything. In publish mode the workflow takes an exclusive parent lease, revalidates
+the parent, creates or reuses one issue per slice with a stable marker, links native sub-issues and
+adds native blocked-by edges, then verifies them. Created slices get the configured ready-for-agent,
+needs-info or ready-for-human label; relevant parent labels and the milestone are inherited. The
+parent stays open. Slices are returned as `actionable`, `blocked`, `needsInfo` or `humanOnly`, with
+created/reused URLs and the dependency graph. Details and recovery semantics are in
+[`docs/issue-decompose.md`](docs/issue-decompose.md).
+
 ### pr-prepare
 
 Brings an existing PR to a verified, merge-ready state and **never merges**. It owns initialization,
@@ -576,7 +641,7 @@ is the head and its base is current.
 Run the local decision tests:
 
 ```sh
-node --test --experimental-strip-types tests/issue-assess.test.ts tests/pr-delivery.test.ts tests/pr-delivery.ci.test.ts
+node --test --experimental-strip-types tests/issue-assess.test.ts tests/issue-assess.v7.test.ts tests/issue-decompose.test.ts tests/pr-delivery.test.ts tests/pr-delivery.ci.test.ts
 ```
 
 The tests use temporary disposable Git repositories for diff, fingerprint, worktree-identity and
@@ -646,6 +711,18 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   requirements and four slices carrying dependencies, external blockers and authorization. An
   earlier DeepSeek assessment of #343 produced `already-implemented`; that result motivated the
   criterion-level completion and authorization policy in version 7.
+- **`issue-decompose`:** 23 deterministic tests pass: requirement coverage and rewording, acyclic
+  dependency graphs and cycles, stale supplied assessments, existing/closed sub-issues and duplicate
+  prevention, enabling prefactors, partially blocked slices, label routing, publication replay,
+  lease expiry and typed outcomes. Live read-only previews on ContextNetwork #143 at base
+  `b5df2e74`: `bd40d111a18574dd88efe2d98b998c3a` invoked `issue-assess` v8 as a child
+  (`3e3b889301fa20bfcd9df6043d8f2306`) and validated five slices in 6m08s; `65c189f16f768989db2f93ae19ddd4eb`
+  reused a fresh supplied assessment (assessment model unused) and validated two slices in 4m37s;
+  `edfee7dfb712167aac381338a1d0e3d4` returned four fully detailed slices in 4m10s; the final
+  published bytes revalidated as `23d6cc95a912d02e6f1f5a8b4b423e73` with two slices. No GitHub issue
+  was created or changed. Live publication, native relationship creation and interrupted-run
+  recovery were not exercised because no disposable repository was available; the deterministic
+  publication/replay tests and read-only GraphQL introspection are the evidence instead.
 - **`pr-prepare` / `pr-merge` decision logic:** 32 local tests pass, including provider-neutral CI
   authority, merge-gate failures, attempt diffs, partial test resolution, lock ownership, cleanup and
   commit/push recovery.

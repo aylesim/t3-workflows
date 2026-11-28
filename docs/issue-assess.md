@@ -4,8 +4,9 @@
 implementation by an inexpensive coding model. It never creates a worktree, never edits the
 repository, and never writes to GitHub issues, labels, branches or pull requests.
 
-- Definition: `workflows/issue-assess-v7.ts`, version 7 (versions 1 and 2 are retained for journal
-  compatibility)
+- Definition: `workflows/issue-assess-v8.ts`, version 8 (version 7 keeps the same body for existing
+  journals; versions 1 and 2 are also retained)
+- Shared body for versions 7 and 8: `workflows/issue-assess/definition.ts`
 - Pure routing, extraction, dimensions and outcome logic: `workflows/issue-assess/assess-v7.ts`
 - Read-only context gathering: `workflows/issue-assess/context-v7.ts`
 - Tests: `tests/issue-assess.v7.test.ts` (version 1 logic keeps `tests/issue-assess.test.ts`)
@@ -199,6 +200,14 @@ OpenCode, 20-minute timeout and 80 advisory tool calls:
   granularity is `oversized`. The outcome is decomposition, with four slices carrying covered
   requirements, slice dependencies, external blockers (`#28` TIA, missing model/search credentials),
   human authorization and independent implementability.
+
+## Composition
+
+Version 8 is the same body as version 7 with one change: active runs of `issue-assess` and
+`issue-decompose` no longer count as an implementation run covering the issue. Without that,
+`issue-decompose` invoking `issue-assess` on the same issue would receive a false
+`already-in-progress` result from its own parent run. Version 7 is kept unchanged so every stored
+journal still replays.
 
 ## Limitations
 

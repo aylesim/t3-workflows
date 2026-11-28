@@ -182,6 +182,30 @@ installed `app.asar`, in addition to the official authoring skill:
 - **Step names are global to the run.** A polling loop needs a distinct name per round and poll;
   reusing `observe` after a retry fails at runtime.
 
+### Verified while building `issue-decompose` (2026-11-29)
+
+- **Importing a workflow entry file duplicates its definitions.** A probe file that imported
+  `issue-assess-v7.ts` failed to load with `issue-assess@7 is defined twice`. The loader imports each
+  entry with a cache-busting query; a relative import from another entry therefore executes the
+  definition a second time.
+- **A shared definition module works.** Moving the body and the `workflow(...)` call into a subfolder
+  helper (`issue-assess/definition.ts`) and importing it from two entry files registered each
+  definition once, because Node caches the helper module for the process. This is the supported way
+  to hand the same definition to `invoke`.
+- **`invoke` takes the definition object, never the name.** Passing a string throws with an explicit
+  message. Caller and callee can live in different files when the callee is imported from a shared
+  helper.
+- **Invoke keys are global, not per parent run.** A key such as `.../assess/<baseSha>` is refused on
+  a later parent run with "started by something else under this key". Scope the key to the caller
+  run (`.../assess/<run.id>`) so replay reuses the child and a new parent run starts its own.
+- **A parent run can make a child assessor see `already-in-progress`.** `issue-assess` counts active
+  runs with the same subject; the decomposer's own run matched. `issue-assess` v8 excludes
+  `issue-assess` and `issue-decompose` runs from that check. Analysis workflows are not
+  implementation work.
+- **GitHub native relationships are available** on this account: GraphQL exposes `addSubIssue`,
+  `addBlockedBy`, `subIssues`, `blockedBy` and `blocking`. The context for #143 already had a closed
+  sub-issue and six blocked-by edges, so the mutations were verified against a real hierarchy shape.
+
 ## Repository-specific decisions
 
 - `~/.t3/workflows` is a **directory symlink** to `workflows/`. T3 watches that path, so edits and
@@ -192,13 +216,14 @@ installed `app.asar`, in addition to the official authoring skill:
   repository itself.
 - T3 must be restarted once after creating or changing the directory symlink so its watcher binds to
   the new target. Later edits need no restart.
-- **Reload caveat observed on 2026-11-28 (build `0.1.14-nightly.20261128.5385`).** Creating a new
-  workflow file under the watched folder registered it, but overwriting an already-loaded file in
-  place did not replace the running body: the catalog kept executing the previous definition and
-  `version` (observed by editing a file from version 3 to 4 and still seeing `issue-assess@3` runs).
-  Local helper imports behaved the same way. To validate a change without restarting the server,
-  write the new body under a new file path (and bump `version`); a restart normalizes the catalog.
-  Do not assume an in-place edit was loaded just because the file on disk is correct.
+- **Reload caveat observed on 2026-11-28 (build `0.1.14-nightly.20261128.5385`).** Editing a file
+  in place did not replace the running body, and deleting it did not remove the definition while the
+  server kept its last good version (observed by editing a file from version 3 to 4 and still seeing
+  `issue-assess@3` runs). The loader itself compares the **full file content** (`seen`), not mtime,
+  and reloads every changed file in one pass — but the reload is event-driven and the folder watcher
+  did not emit a change event through the `~/.t3/workflows` symlink. Adding or removing any file
+  triggers a reload that then re-reads edited files; `touch` on a `.txt` file was enough. Do not
+  assume an in-place edit was loaded just because the file on disk is correct.
 - `T3CODE_WORKFLOWS` is not used for the desktop app. A Finder-launched app does not inherit shell
   environment, and the variable replaces the default folder rather than extending it.
 - Model defaults are plain data at the top of each workflow and can be overridden per run through
