@@ -222,8 +222,14 @@ installed `app.asar`, in addition to the official authoring skill:
   `issue-assess@3` runs). The loader itself compares the **full file content** (`seen`), not mtime,
   and reloads every changed file in one pass — but the reload is event-driven and the folder watcher
   did not emit a change event through the `~/.t3/workflows` symlink. Adding or removing any file
-  triggers a reload that then re-reads edited files; `touch` on a `.txt` file was enough. Do not
-  assume an in-place edit was loaded just because the file on disk is correct.
+  triggers a reload that then re-reads edited files. Do not assume an in-place edit was loaded just
+  because the file on disk is correct.
+- **Changing an imported helper needs a new module URL.** The reload re-imports the changed entry
+  file, but a helper it already imported resolves from Node's module cache. The reload then fails
+  with "The requested module … does not provide an export named …" and the last good workflow stays
+  active. Give the helper a new path (this repository versions helpers such as
+  `decompose-core-v2.ts`) or restart the server. Adding a `.txt` file triggers the folder scan; adding
+  a throwaway definition also works.
 - `T3CODE_WORKFLOWS` is not used for the desktop app. A Finder-launched app does not inherit shell
   environment, and the variable replaces the default folder rather than extending it.
 - Model defaults are plain data at the top of each workflow and can be overridden per run through

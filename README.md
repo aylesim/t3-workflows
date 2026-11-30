@@ -347,9 +347,9 @@ workflows/                    T3 workflow definitions (loaded by T3)
     context-v7.ts             read-only GitHub/docs context gathering
   issue-decompose.ts          oversized issue -> native GitHub sub-issues
   issue-decompose/
-    decompose-core.ts         coverage, dependency, label and publication logic
-    context.ts                read-only parent/sub-issue/decision/capability context
-    github.ts                 deterministic issue creation and relationship mutations
+    decompose-core-v2.ts      semantic coverage, dependency, label and publication logic
+    context-v2.ts             read-only parent/sub-issue/decision/capability context
+    github-v2.ts              deterministic creation, intent recovery and relationship mutations
   pr-delivery.ts              three definitions: pr-prepare, pr-merge, pr-delivery
   pr-delivery/
     engine-logic.ts           pure progress, merge-gate and cleanup decisions
@@ -357,7 +357,7 @@ workflows/                    T3 workflow definitions (loaded by T3)
     engine-git.ts             async Git/process integration
 tests/
   issue-assess.test.ts        issue routing and staleness tests
-  issue-decompose.test.ts     decomposition coverage, graph and publication tests
+  issue-decompose.test.ts     semantic coverage, graph, recovery and publication tests
   pr-delivery.test.ts         Node tests for pure logic and Git boundaries
   pr-delivery.ci.test.ts      provider-neutral verification tests
 archive/                      definitions and history T3 must not load
@@ -529,11 +529,20 @@ t3 workflow start issue-decompose \
 
 `publication.mode` is `publish` by default; `preview` runs the full decomposition and validation
 without creating anything. In publish mode the workflow takes an exclusive parent lease, revalidates
-the parent, creates or reuses one issue per slice with a stable marker, links native sub-issues and
-adds native blocked-by edges, then verifies them. Created slices get the configured ready-for-agent,
-needs-info or ready-for-human label; relevant parent labels and the milestone are inherited. The
-parent stays open. Slices are returned as `actionable`, `blocked`, `needsInfo` or `humanOnly`, with
-created/reused URLs and the dependency graph. Details and recovery semantics are in
+the parent, creates or reuses one issue per slice with a stable intent, links native sub-issues and
+adds native blocked-by edges, then verifies them. The intent (repository + parent + slice + title)
+is persisted before the remote call and embedded in the issue marker; a resumed run enumerates the
+repository's recent issues and adopts a match, and stops rather than creating a second issue when
+the outcome is ambiguous. Created slices get the configured ready-for-agent, needs-info or
+ready-for-human label; relevant parent labels and the milestone are inherited. The parent stays
+open. Slices are returned as `actionable`, `blocked`, `needsInfo` or `humanOnly`, with
+created/reused/recovered URLs and the dependency graph.
+
+Every criterion is split into constituent obligations. The plan must quote each obligation verbatim
+from the original requirement and tie it to a concrete acceptance criterion; negatives,
+security/privacy constraints, evidence duties and compound clauses each need their own row. A
+same-agent audit reviews the semantics and may trigger one bounded revision before anything is
+published. Details and recovery semantics are in
 [`docs/issue-decompose.md`](docs/issue-decompose.md).
 
 ### pr-prepare
@@ -711,19 +720,20 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   requirements and four slices carrying dependencies, external blockers and authorization. An
   earlier DeepSeek assessment of #343 produced `already-implemented`; that result motivated the
   criterion-level completion and authorization policy in version 7.
-- **`issue-decompose`:** 23 deterministic tests pass: requirement coverage and rewording, acyclic
-  dependency graphs and cycles, stale supplied assessments, existing/closed sub-issues and duplicate
-  prevention, enabling prefactors, partially blocked slices, label routing, publication replay,
-  lease expiry and typed outcomes. Live read-only previews on ContextNetwork #143 at base
-  `b5df2e74`: `bd40d111a18574dd88efe2d98b998c3a` invoked `issue-assess` v8 as a child
-  (`3e3b889301fa20bfcd9df6043d8f2306`) and validated five slices in 6m08s; `65c189f16f768989db2f93ae19ddd4eb`
-  reused a fresh supplied assessment (assessment model unused) and validated two slices in 4m37s;
-  `edfee7dfb712167aac381338a1d0e3d4` returned four fully detailed slices in 4m10s; the final
-  published bytes revalidated as `cc93dca78187bf17afca72111998a499` with five slices and zero
-  validation errors. No GitHub issue
-  was created or changed. Live publication, native relationship creation and interrupted-run
-  recovery were not exercised because no disposable repository was available; the deterministic
-  publication/replay tests and read-only GraphQL introspection are the evidence instead.
+- **`issue-decompose` v2:** 34 deterministic tests pass, including semantic obligation coverage,
+  verbatim preservation, compound/negative/security/privacy/evidence obligations, already-verified
+  versus assigned work, intent markers, recovery decisions, publication replay, cycles, stale
+  assessments, duplicate prevention and label routing. Live read-only previews on ContextNetwork
+  #143 at base `b5df2e74`: `d6df61afbfbbd882a6a620be12ed7843` was correctly rejected as
+  `inconclusive` by the semantic audit (the RLS/insert path for an external Discovery was not
+  authorized, and a failing negative had no owning repair); `8e9cdcbeb878e4309a414dadcf6e4264`
+  passed the audit after one bounded revision with 9 verbatim obligations mapped to concrete
+  acceptance criteria across 6 slices; the final bytes (`1a382b3d3c32b1b2c76c497a1b613673`)
+  re-ran and were rejected as `inconclusive` because the product retriever cannot produce the
+  corpus's project and opportunity subjects as written. No GitHub issue was created or changed. Live publication,
+  native relationship creation and interrupted-run recovery were not exercised because no
+  disposable repository was available; the deterministic tests, read-only GraphQL introspection and
+  the intent/recovery logic are the evidence instead.
 - **`pr-prepare` / `pr-merge` decision logic:** 32 local tests pass, including provider-neutral CI
   authority, merge-gate failures, attempt diffs, partial test resolution, lock ownership, cleanup and
   commit/push recovery.

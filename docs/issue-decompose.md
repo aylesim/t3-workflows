@@ -5,10 +5,10 @@ external orchestrator can schedule. The model proposes the decomposition; determ
 steps validate it and publish it. The workflow never implements the work, never edits the target
 repository, never creates a branch or pull request, and never closes the parent issue.
 
-- Definition: `workflows/issue-decompose.ts`, version 1
-- Pure validation/publication logic: `workflows/issue-decompose/decompose-core.ts`
-- Read-only context: `workflows/issue-decompose/context.ts`
-- GitHub mutations: `workflows/issue-decompose/github.ts`
+- Definition: `workflows/issue-decompose.ts`, version 2
+- Pure validation/publication logic: `workflows/issue-decompose/decompose-core-v2.ts`
+- Read-only context: `workflows/issue-decompose/context-v2.ts`
+- GitHub mutations: `workflows/issue-decompose/github-v2.ts`
 - Tests: `tests/issue-decompose.test.ts`
 - Assessment child: `issue-assess` v8 from `workflows/issue-assess/definition.ts`
 
@@ -97,14 +97,19 @@ overrides it by title.
    existing sub-issues and the installed `to-tickets` methodology. The skill file is read and inlined
    into the brief, so the method does not depend on the provider's skill-loading behaviour.
 7. **Validation** — pure checks (below) run before anything is published.
-8. **Bounded revision** — deterministic errors (and, when configured, stronger-review objections)
-   are sent back to the same draft thread. At most `maxRevisionAttempts` turns (0–2). There is no
-   multi-agent consensus gate; the stronger review is advisory.
-9. **Preflight** — the parent is re-read; a changed revision, state or sub-issue set stops publication.
-10. **Publication** — slices are created in topological order, linked as native sub-issues, and
-    connected with native blocked-by edges. Each slice is one journaled step; markers make every
-    step idempotent.
-11. **Verify** — the parent's sub-issues and every expected blocked-by edge are queried back.
+8. **Semantic audit** — the same agent, on the same thread, audits whether every constituent
+   obligation is genuinely represented in a concrete acceptance criterion. The audit is a structured
+   self-check, not a second reviewer. Findings go through the bounded revision and one re-audit; a
+   plan that still narrows or loses a requirement is not published.
+9. **Bounded revision** — deterministic errors, audit findings (and, when configured,
+   stronger-review objections) are sent back to the same draft thread. At most
+   `maxRevisionAttempts` turns (0–2). There is no multi-agent consensus gate; the stronger review is
+   advisory.
+10. **Preflight** — the parent is re-read; a changed revision, state or sub-issue set stops publication.
+11. **Publication** — slices are created in topological order, linked as native sub-issues, and
+    connected with native blocked-by edges. Each slice is one journaled step with a persisted
+    intent; see recovery below.
+12. **Verify** — the parent's sub-issues and every expected blocked-by edge are queried back.
 
 ## Decomposition rules
 
@@ -121,7 +126,9 @@ external blockers, likely affected areas, a shared-interface flag and a specific
 (`ready` / `needs-info` / `human-only`). Unresolved product decisions stay unresolved: they are
 listed in `unresolvedRequirements` or make the slice `needs-info`.
 
-## Deterministic validation
+## Deterministic and semantic validation
+
+Structural checks:
 
 - Every original criterion id is covered by at least one slice or explicitly unresolved with a
   reason; unknown ids and a fully unresolved plan are errors.
@@ -139,6 +146,28 @@ listed in `unresolvedRequirements` or make the slice `needs-info`.
 - Two slices that are not ordered by a dependency path cannot both change the same shared area when
   both declare `changesSharedInterface`.
 - Publication refuses to proceed when native sub-issues are unavailable.
+
+Semantic coverage audit:
+
+- The plan returns one `coverage` row per constituent obligation. `obligation` must be a **verbatim**
+  substring (≥12 characters) of the original criterion; translations, summaries and paraphrases are
+  rejected.
+- Compound criteria (separated by `;`, `and`, or a standalone Italian `e`) require at least two
+  obligations.
+- Every row has a kind (`positive`, `negative`, `security`, `privacy`, `evidence`) and a status:
+  - `assigned`: must name an existing slice and an acceptance criterion copied exactly from that
+    slice. Placeholder criteria such as “Covers C1” are rejected. The slice must also list the
+    criterion id.
+  - `already-verified`: must carry concrete evidence and no slice. This is how work that is already
+    implemented and proven is distinguished from work assigned to a future ticket.
+  - `unresolved`: no slice, and the criterion must appear in `unresolvedRequirements`.
+- Negative, security/authorization, privacy and proof/measurement cues in the original text require
+  at least one obligation of the matching kind.
+- Every slice criterion listed in `requirementsCovered` needs a mapped obligation, so an id cannot be
+  claimed without a concrete acceptance criterion behind it.
+- The same-agent audit then checks semantic representation, compound obligations, negatives,
+  security, privacy, evidence, blocked obligations and narrowing; it may revise the plan once more
+  before publication. An audit that still fails blocks publication with `inconclusive`.
 
 Warnings (duplicate criterion coverage, enabling prefactors, low confidence) are recorded but do not
 block publication. Semantic quality — verticality, architectural coherence, slice size — remains
@@ -161,20 +190,45 @@ the agent's responsibility and, when configured, the stronger reviewer's.
 
 ### Idempotency and recovery
 
-- The exclusive parent lease prevents two publish runs at once.
-- Immediately after creation, each slice's number and URL are written to
-  `issue-decompose/<owner/repo>#<issue>/slices/<slice-id>`. On replay this store record is the
-  authoritative identity, so a crash between create and link does not create a duplicate. A marker
-  search is the secondary identity for an issue created by an earlier run whose store record is
-  missing; on private repositories GitHub's search API can return 404 to the token, so the store is
-  deliberately primary. A completed publication replayed on a new key creates nothing.
-- One journaled step per slice; a failed step pauses the run and resumes from the same step.
-  Marker lookup makes the re-run safe. An interrupted run that is resumed reuses what exists.
-- The publication record is stored at
-  `issue-decompose/<owner/repo>#<issue>/publication`.
-- Hard GitHub failures pause the run (retryable). Semantic stops (a closed reuse target, a missing
-  dependency) stop the batch and return `partially-published` with the failure. Unfinished
-  publication is never retried in the background.
+The workflow does not claim exactly-once publication. It provides an at-most-once create per stable
+intent, and it stops safely when the remote outcome cannot be reconciled.
+
+- **Stable intent.** Before any remote create, the step writes
+  `issue-decompose/<owner/repo>#<issue>/slices/<slice-id>` with `phase: "intent"`, a stable
+  `intentId` (hash of repository, parent, slice id and normalized title; independent of the run id
+  and base SHA), the title and a body fingerprint. The intent is embedded in the issue marker as
+  `intent=<id>`.
+- **Recovery before creation.** A publish step, in order:
+  1. uses a persisted `phase: "created"` identity;
+  2. matches a native child by the marker/intent;
+  3. enumerates the repository's 100 most recently created open/closed issues through GraphQL
+     `repository.issues` and matches the exact intent marker, parent and slice id. This replaces
+     GitHub Search, which returned 404 to this token on a private repository;
+  4. verifies that a recovered issue is open, is not a child of a different parent, and has the
+     intended title;
+  5. only then creates.
+- **Interruption points.**
+  - Crash after intent, before create, nothing remote: the next run finds no matching issue and no
+    created identity; because the phase is `intent`, it stops rather than creating again. An
+    operator who confirms no issue exists deletes the slice record to allow a fresh attempt.
+  - Crash after create, before the record update: the intent exists, enumeration finds the issue by
+    its marker, and the step adopts it, writes `phase: "created"`, links it and continues.
+  - Create returns an error or times out: the step marks the record `unresolved`, runs one
+    reconciliation lookup, adopts an issue if found, and otherwise throws with the intent preserved.
+  - Crash after link: the intent/created record and the native child both identify the issue; reuse.
+- **Ambiguity is a stop, not a retry.** If more than one issue matches the intent, or a previous
+  attempt exists and no match can be found, the step pauses the run and never creates a second
+  issue. The ambiguity is visible in the paused step and the store.
+- **Partial state.** The result lists `publication.recovered`, `publication.pending`, created and
+  reused numbers and the failure reasons. The store keeps the intent for every attempted slice, so
+  an operator can inspect it with `t3 workflow store list issue-decompose/`.
+- **Recovery procedure.** Resume the paused run after fixing the cause. If the step reports an
+  ambiguous intent, verify the repository for the marker; if no issue exists, delete that slice's
+  store entry and resume; if an issue exists, link it manually or let the next run adopt it. Never
+  create a replacement issue while the intent is unresolved.
+- The exclusive parent lease prevents two publish runs at once. Hard GitHub failures pause the run;
+  semantic stops return `partially-published`. A completed publication replayed on a new key creates
+  nothing.
 
 ## Result
 
@@ -184,11 +238,13 @@ Key fields:
 - `outcome`: `decomposed`, `preview`, `partially-published`, `already-decomposed`,
   `not-decomposable`, `blocked`, `inconclusive`;
 - assessment source/freshness and any staleness reasons;
-- requirement basis, per-criterion coverage and unresolved requirements;
+- requirement basis, per-criterion semantic coverage (verbatim obligations, kind, status, slice and
+  acceptance criterion) and unresolved requirements;
 - the full plan: summary, confidence, order, dependency graph and every slice with its scope,
   acceptance criteria, verification, blockers, authorization, affected areas and published identity;
-- validation errors/warnings;
-- publication: mode, completeness, created/reused/failed numbers, verified links and missing edges;
+- validation errors/warnings and the semantic audit findings;
+- publication: mode, completeness, created/reused/failed numbers, verified links and missing edges,
+  recovered identities and pending intents;
 - `actionable`, `blocked`, `needsInfo`, `humanOnly` classifications, conflicts, skill behaviour,
   model usage, limitations and next action.
 
@@ -201,75 +257,106 @@ Key fields:
 - GitHub mutations happen only in deterministic steps, never in the agent.
 - The workflow is additive: `issue-assess` v7 remains defined for old journals, and v8 is the same
   body with analysis runs excluded from its `already-in-progress` check.
-- Marker search on a private repository depends on the token's search access; the per-slice store
-  record is the primary recovery identity and does not.
+- Recovery enumerates the 100 most recent issues. If more than 100 issues were created between an
+  interrupted attempt and the recovery run, the intent is treated as ambiguous and publication
+  stops; it does not fall back to creating a duplicate.
+- The create call is not idempotent at the GitHub API level. Safety comes from the persisted intent
+  plus repository reconciliation; exactly-once cannot be guaranteed if the store is lost or the
+  issue is outside the enumeration window.
 
 ## Validation
 
-Deterministic tests cover requirement coverage and rewording, dependency validation and cycles,
-stale assessments, existing sub-issues and duplicate prevention, partially blocked decomposition,
-label routing, enabling prefactors, publication planning/replay and typed outcomes. Run:
+Deterministic tests cover structural coverage, semantic obligation coverage, verbatim
+preservation, compound criteria, negative/security/privacy/evidence obligations, already-verified
+versus assigned work, dependency validation and cycles, stale assessments, existing sub-issues,
+duplicate prevention, label routing, publication planning/replay, intent recovery decisions and
+typed outcomes. Run:
 
 ```sh
 node --test --experimental-strip-types tests/issue-decompose.test.ts
 ```
 
-Live read-only preview against `aylesim/ContextNetwork` issue #143 at base
+34 focused tests pass; the full repository suite is 91/91.
+
+Live read-only previews against `aylesim/ContextNetwork` issue #143 at base
 `b5df2e7405bc14651e3c5577db6c4471783d15dc`:
 
-- `bd40d111a18574dd88efe2d98b998c3a` — no supplied assessment; `issue-assess` v8 was invoked as a
-  child run (`3e3b889301fa20bfcd9df6043d8f2306`), returned `needs-decomposition` at high confidence,
-  and five slices validated. 6m08s.
-- `65c189f16f768989db2f93ae19ddd4eb` — a fresh supplied assessment was reused (assessment model not
-  used) and two slices validated. 4m37s.
-- `edfee7dfb712167aac381338a1d0e3d4` — supplied assessment, four slices, full slice detail
-  returned. 4m10s.
-- `23d6cc95a912d02e6f1f5a8b4b423e73` — supplied assessment, two slices (one ready, one human-only)
-  validated. 6m10s.
-- `cc93dca78187bf17afca72111998a499` — final bytes with coverage keyed to authoritative ids:
-  supplied assessment, five slices, zero validation errors. 4m. Granularity varies between runs.
+- `d6df61afbfbbd882a6a620be12ed7843` — v2, supplied assessment. The semantic audit **rejected** the
+  plan as `inconclusive`: one acceptance criterion assumed an insert path that the cited RLS grants
+  and policies do not allow, and a failing negative had no owning repair. 14m43s. This is the
+  intended failure mode: the plan was not published while a requirement was impossible or unowned.
+- `8e9cdcbeb878e4309a414dadcf6e4264` — v2, supplied assessment. The audit passed after one bounded
+  revision (`attempts: 2`): 9 verbatim obligations mapped to concrete acceptance criteria across 6
+  slices. 16m06s. This is the representative semantic preview below.
+- `1a382b3d3c32b1b2c76c497a1b613673` — the final published bytes, supplied assessment. The audit
+  rejected a different plan after one revision: the product retriever admits only person and
+  organization subjects, while the rubric requires project and opportunity subjects, so the retriever
+  obligation was presented as deliverable without a verified path. `inconclusive`; nothing was
+  published. 18m20s. This confirms the guardrail runs on the shipped code.
 
 No issue was created, edited, labelled or closed on ContextNetwork. Live publication, native
-relationship creation and interrupted-run recovery were **not** exercised because no disposable
-GitHub repository was available; that limitation is reported rather than simulated.
+relationship creation and an interrupted live publication were **not** exercised because no
+disposable GitHub repository was available. The recovery logic is covered by deterministic tests;
+its live behaviour is intended, not verified.
 
-## Proposed decomposition of #143 (preview `edfee7df…`)
+## Proposed decomposition of #143 (preview `8e9cdcb…`)
 
-Requirements (extracted, Italian): C1 — retriever and ranking beat the fixed rubric and its
-negatives, with external Discovery from a professional source and persistent evidence; C2 — no
-invented results or writes before an act, with the live measure's outcome and cost documented
-without spending during triage. Every slice below covers C1 and C2 because the slices cut vertically
-through the capability rather than mapping one criterion to one layer.
+Requirements (extracted, Italian):
 
-1. **`external-candidate-gate`** — *External Search candidates pass a professional-page, suppression
-   and canonicalisation gate, proved offline.* Ready, immediately actionable. Scope: a pure stage-3
-   gate over normalised results, canonicalisation and dedupe, professional-page admission, stable
-   candidate identity, fail-closed discards, 400-character minimised query. Exclusions: no provider
-   call, persistence, ranking or Fetch. Verification: offline fixture suite for every accept/reject
-   and dedupe case, a no-I/O proof, `npm run check`.
-2. **`external-search-turn`** — *Search shows external results with a professional source, honest
-   counts, a web-covered budget and no write.* Ready, blocked by `external-candidate-gate`. Scope:
-   stage 3 through the real Web Search boundary, one ranking call, external cards with domain/URL/date,
-   computed counts, the fail-closed external-failure line, one conservative web-covering reservation,
-   zero writes before an act. Verification: turn and pipeline tests against the HTTP double, a write
-   spy, budget tests, parity between the offline pipeline and the Assistant turn.
-3. **`live-search-measure`** — *Run the authorized live Search measure over the rubric including
-   external results, and sign the log.* Human-only; blocked by `external-search-turn`; external
-   blockers are the real IONOS/Staan credentials, the model choice (#166) and the Staan legal
-   position (#28), with live spend authorized by the owner on 2026-11-26 (Search only, no Fetch).
-   Scope: the operator-run rubric with both negatives, per-query scores, external requests and
-   professional sources, usage/cost, frozen HEAD/corpus hash and a signed run log. Verification: the
-   signed log and its per-query data, offline fail-closed paths, usage reconciled with the price list.
-4. **`promote-search`** — *Promote `search` to `reale` with the signed run as its proof and remove the
-   `finto` sentence.* Needs-info; blocked by `live-search-measure`; the open information is owner/
-   operator acceptance of the signed 8/10 result as the proof, and the manifest's proof path has to
-   name the artifact the harness actually writes. Scope: the manifest row, the proof cell, the copy
-   sentence and the check in both directions; exclusions: no Search behaviour change, no
-   `external-discovery` or release-audit work.
+- **C1** — Retriever e ranking superano la rubrica fissata e i suoi negativi; Discovery esterna con
+  fonte professionale e prove persistenti.
+- **C2** — Niente risultati inventati o scritture prima di un atto; esito e costo della misura live
+  documentati senza spendere durante il triage.
 
-Dependency graph: `external-candidate-gate` → `external-search-turn` → `live-search-measure` →
-`promote-search`. Immediately actionable: `external-candidate-gate`. Blocked by another slice:
-`external-search-turn`. Human-only: `live-search-measure`. Needs information: `promote-search`.
+Nine verbatim obligations were mapped. Every row below is quoted from the criterion and points at
+the exact acceptance criterion that carries it.
+
+| Id | Criterion | Kind | Slice | Verbatim obligation |
+|---|---|---|---|---|
+| C1.1 | C1 | positive | s5 | Retriever e ranking superano la rubrica fissata |
+| C1.2 | C1 | negative | s5 | e i suoi negativi |
+| C1.3 | C1 | positive | s3 | Discovery esterna |
+| C1.4 | C1 | positive | s2 | con fonte professionale |
+| C1.5 | C1 | evidence | s3 | e prove persistenti |
+| C2.1 | C2 | negative | s1 | Niente risultati inventati |
+| C2.2 | C2 | security | s3 | o scritture prima di un atto |
+| C2.3 | C2 | evidence | s5 | esito e costo della misura live documentati |
+| C2.4 | C2 | negative | s4 | senza spendere durante il triage |
+
+Slices:
+
+1. **`s1-external-results-organizations`** (ready) — Search shows external organizations, projects and
+   opportunities from official sources and writes nothing. Acceptance includes: every shown title,
+   URL and evidence anchor maps to a stored subject or provider result; a failed or empty web answer
+   prints the exact contract sentence with no external card; suppression, social, directory,
+   marketplace, link-list and contact pages never become cards.
+2. **`s2-external-persons-professional-page`** (ready, blocked by s1) — an external person only through
+   a professional page about her work. Acceptance includes the own-domain/organization-page rule, the
+   no-request/contact/draft/notification card shape, and zero results plus the exact sentence for an
+   identity-only phrase.
+3. **`s3-external-discovery-at-the-act`** (ready, blocked by s1 and s2) — the Member's act stores one
+   external Discovery with the frozen reason, canonical URL, domain and fetch date. Its acceptance
+   criteria carry the two obligations the review called out:
+   - **persistent evidence (C1.5):** “The stored Discovery and its evidence remain readable and
+     resolve on both sides in a fresh session after the act … thirty-day expiry; idempotent re-act.”
+   - **no write before an act (C2.2):** “A Search that is not acted on writes nothing: no external
+     subject, Discovery, evidence, Context or visit row; only the Member's act creates the row.”
+4. **`s4-truthful-live-harness`** (ready, blocked by s1 and s2) — the offline harness drives the real
+   pipeline, scores both branches and both negatives, and refuses to record a pass for a miss. It
+   spends nothing with placeholder credentials (C2.4).
+5. **`s5-authorized-live-run-and-promotion`** (human-only, blocked by s3 and s4; external blocker
+   #28) — the operator-run signed rubric and conditional promotion. It carries the pass threshold,
+   both negative sentences, the signed outcome, cost evidence (C2.3), and explicit owner/operator
+   authorization for spend, the Staan TIA/DPA, the removal channel, the model choice and promotion.
+   Fetch remains unauthorized.
+
+Dependency graph: `s1 → s2 → s3` and `s1 → s4`, `s3 → s5`, `s4 → s5`. Immediately actionable:
+`s1-external-results-organizations`. Human-only: `s5-authorized-live-run-and-promotion`. There is
+no needs-info slice; the remaining decisions are recorded as human authorization and external
+blockers on s5.
+
+The earlier `d6df61…` run is retained as evidence that the audit catches a plan that would have
+claimed an impossible write path or left a failing negative unowned.
 
 ## Limitations
 

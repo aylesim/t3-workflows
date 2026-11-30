@@ -3,52 +3,9 @@
 // Reuses issue-assess v7 context gathering and adds the parent's native
 // sub-issue/dependency state plus the CLI capability probe.
 
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-
 import { gatherContext, type ContextBundle } from "../issue-assess/context-v7.ts";
-import { parseMarker, type ExistingChild } from "./decompose-core.ts";
-import { readRepoLabels } from "./github.ts";
-
-const execFileAsync = promisify(execFile);
-
-export interface ExecResult {
-  ok: boolean;
-  stdout: string;
-  stderr: string;
-  status?: number;
-}
-
-async function run(command: string, args: string[], options: { timeout?: number } = {}): Promise<ExecResult> {
-  try {
-    const { stdout, stderr } = await execFileAsync(command, args, {
-      encoding: "utf8",
-      timeout: options.timeout ?? 120_000,
-      maxBuffer: 24 * 1024 * 1024,
-    });
-    return { ok: true, stdout: String(stdout), stderr: String(stderr) };
-  } catch (error) {
-    const cause = error as { stdout?: unknown; stderr?: unknown; message?: string; code?: number };
-    return {
-      ok: false,
-      stdout: String(cause.stdout ?? ""),
-      stderr: String(cause.stderr ?? cause.message ?? ""),
-      status: typeof cause.code === "number" ? cause.code : undefined,
-    };
-  }
-}
-
-async function gh(args: string[]): Promise<ExecResult> {
-  return run("gh", args);
-}
-
-function parseJson<T>(text: string): T | undefined {
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    return undefined;
-  }
-}
+import { markerFor, parseMarker, type ExistingChild } from "./decompose-core-v2.ts";
+import { ghRun as gh, parseJson, readRepoLabels } from "./github-v2.ts";
 
 export interface ParentState {
   nodeId: string;
@@ -138,7 +95,7 @@ export async function readParentState(repository: string, issue: number): Promis
     labels: nodeLabels(child),
     marker: (() => {
       const parsed = parseMarker(String(child.body ?? ""));
-      return parsed ? `parent=${parsed.parent} slice=${parsed.sliceId}` : null;
+      return parsed ? markerFor(parsed.parent, parsed.sliceId, parsed.intentId ?? undefined) : null;
     })(),
   }));
   return {
@@ -218,50 +175,6 @@ export async function readDecisionPaths(repository: string, sha: string): Promis
  * Finds issues whose body carries this parent's marker but that are not in the
  * native sub-issue list yet (a publication interrupted between create and link).
  */
-export async function readMarkerCandidates(repository: string, parent: number): Promise<ExistingChild[]> {
-  const query = `repo:${repository} t3-issue-decompose in:body`;
-  const result = await gh([
-    "api",
-    "search/issues",
-    "-f",
-    `q=${query}`,
-    "-f",
-    "per_page=50",
-  ]);
-  if (!result.ok) return [];
-  const raw = parseJson<any>(result.stdout);
-  return (raw?.items ?? [])
-    .map((item: any) => ({
-      number: Number(item.number),
-      title: String(item.title ?? ""),
-      state: String(item.state ?? "UNKNOWN"),
-      url: String(item.html_url ?? ""),
-      labels: Array.isArray(item.labels) ? item.labels.map((label: any) => String(label?.name ?? label)) : [],
-      marker: null,
-    }))
-    .filter((item: ExistingChild) => item.number > 0);
-}
-
-export async function readIssueBody(repository: string, number: number): Promise<{ state: string; body: string; labels: string[] } | null> {
-  const result = await gh([
-    "issue",
-    "view",
-    String(number),
-    "--repo",
-    repository,
-    "--json",
-    "state,body,labels",
-  ]);
-  if (!result.ok) return null;
-  const raw = parseJson<any>(result.stdout);
-  if (!raw) return null;
-  return {
-    state: String(raw.state ?? "UNKNOWN"),
-    body: String(raw.body ?? ""),
-    labels: Array.isArray(raw.labels) ? raw.labels.map((label: any) => String(label?.name ?? "")) : [],
-  };
-}
-
 export async function gatherDecomposeContext(input: {
   project: string;
   repository: string;
@@ -307,11 +220,10 @@ export async function gatherDecomposeContext(input: {
     };
   }
 
-  const [parentRead, capabilities, decisionPaths, markerCandidates, repoLabels] = await Promise.all([
+  const [parentRead, capabilities, decisionPaths, repoLabels] = await Promise.all([
     readParentState(input.repository, input.issue),
     readCapabilities(),
     readDecisionPaths(input.repository, base.baseSha),
-    readMarkerCandidates(input.repository, input.issue),
     readRepoLabels(input.repository),
   ]);
   if (!parentRead.ok || !parentRead.parent) {
@@ -329,25 +241,7 @@ export async function gatherDecomposeContext(input: {
     };
   }
 
-  const seen = new Set<number>();
-  const children: ExistingChild[] = [];
-  for (const child of [...parentRead.parent.children, ...markerCandidates]) {
-    if (seen.has(child.number)) continue;
-    seen.add(child.number);
-    children.push(child);
-  }
-  // Marker search returns no marker (the body is not requested); re-read the
-  // body for a candidate only when it is not already a native child.
-  for (const child of children) {
-    if (child.marker !== null) continue;
-    const body = await readIssueBody(input.repository, child.number);
-    child.marker = body?.body
-      ? (() => {
-          const parsed = parseMarker(body.body);
-          return parsed?.parent === input.issue ? `parent=${parsed.parent} slice=${parsed.sliceId}` : null;
-        })()
-      : null;
-  }
+  const children: ExistingChild[] = [...parentRead.parent.children];
 
   const knownIssues = [
     ...base.linkedIssues.map((issue) => issue.number),

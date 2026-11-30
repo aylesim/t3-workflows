@@ -3,6 +3,8 @@
 //
 // This module has no T3 globals and no I/O so it can be tested with node:test.
 
+import { DEFAULT_LABELS } from "../issue-assess/assess-v7.ts";
+
 export interface Criterion {
   id: string;
   text: string;
@@ -29,9 +31,30 @@ export interface ProposedSlice {
   reuseIssue: number | null;
 }
 
+export type ObligationKind = "positive" | "negative" | "security" | "privacy" | "evidence";
+export type ObligationStatus = "assigned" | "already-verified" | "unresolved";
+
+/**
+ * One constituent obligation of an original criterion, tied either to a
+ * concrete acceptance criterion in a slice, to existing verification evidence,
+ * or explicitly left unresolved. `obligation` must be a verbatim part of the
+ * original requirement text.
+ */
+export interface CoverageObligation {
+  criterionId: string;
+  obligationId: string;
+  obligation: string;
+  kind: ObligationKind;
+  status: ObligationStatus;
+  sliceId: string | null;
+  acceptanceCriterion: string;
+  evidence: string[];
+}
+
 export interface ProposedPlan {
   summary: string;
   criteria: Criterion[];
+  coverage: CoverageObligation[];
   slices: ProposedSlice[];
   unresolvedRequirements: Array<{ criterionId: string; reason: string }>;
   confidence: "low" | "medium" | "high";
@@ -45,6 +68,26 @@ export interface ExistingChild {
   url: string;
   marker: string | null;
   labels: string[];
+}
+
+export type RecoveryDecision = "use-persisted" | "adopt-remote" | "create" | "stop";
+
+/**
+ * Decides what a publication step may do after checking its persisted intent
+ * and the repository. It never allows a second create when an earlier attempt
+ * might have succeeded but no matching issue could be found.
+ */
+export function publicationRecoveryDecision(input: {
+  phase: "intent" | "created" | "unresolved" | null;
+  remoteFound: boolean;
+  nativeChildFound: boolean;
+  ambiguous: boolean;
+}): RecoveryDecision {
+  if (input.ambiguous) return "stop";
+  if (input.phase === "created") return "use-persisted";
+  if (input.remoteFound || input.nativeChildFound) return "adopt-remote";
+  if (input.phase === "intent" || input.phase === "unresolved") return "stop";
+  return "create";
 }
 
 export interface ValidationInput {
@@ -67,15 +110,7 @@ export interface ValidationReport {
   unknownCoverage: string[];
 }
 
-export const DEFAULT_LABELS = {
-  needsTriage: ["needs-triage"],
-  needsInfo: ["needs-info"],
-  readyForAgent: ["ready-for-agent", "ready"],
-  readyForHuman: ["ready-for-human"],
-  wontfix: ["wontfix", "invalid"],
-  wayfinderPrefix: "wayfinder:",
-};
-
+export { DEFAULT_LABELS };
 export type LabelMapping = typeof DEFAULT_LABELS;
 
 export function normalizeRepository(repository: string): string {
@@ -119,13 +154,48 @@ export function normalizeTitle(title: string): string {
   return title.trim().toLowerCase().replace(/\s+/g, " ").replace(/[.:;]+$/, "");
 }
 
-export function markerFor(parent: number, sliceId: string): string {
-  return `<!-- t3-issue-decompose: parent=${parent} slice=${sliceId} -->`;
+/** Stable fingerprint of an issue body/title intent, for recovery comparison. */
+export function bodyFingerprint(value: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = Math.imul(hash ^ value.charCodeAt(index), 16777619) >>> 0;
+  }
+  return hash.toString(36);
 }
 
-export function parseMarker(body: string): { parent: number; sliceId: string } | null {
-  const match = String(body ?? "").match(/<!--\s*t3-issue-decompose:\s*parent=(\d+)\s+slice=([a-z0-9-]+)\s*-->/);
-  return match ? { parent: Number(match[1]), sliceId: match[2] } : null;
+/**
+ * Stable publication identity: it must not depend on the run id or the base
+ * SHA, so a recovery run recognizes an issue created by an earlier attempt.
+ * It is embedded in the body marker and persisted as the intent.
+ */
+export function publicationIntentId(
+  repository: string,
+  parent: number,
+  sliceId: string,
+  title: string,
+): string {
+  const source = `${normalizeRepository(repository)}|${parent}|${sliceId}|${normalizeTitle(title)}`;
+  let hash = 2166136261;
+  for (let index = 0; index < source.length; index += 1) {
+    hash = Math.imul(hash ^ source.charCodeAt(index), 16777619) >>> 0;
+  }
+  return `i${hash.toString(36)}`;
+}
+
+export function markerFor(parent: number, sliceId: string, intentId = ""): string {
+  const intent = intentId ? ` intent=${intentId}` : "";
+  return `<!-- t3-issue-decompose: parent=${parent} slice=${sliceId}${intent} -->`;
+}
+
+export function parseMarker(
+  body: string,
+): { parent: number; sliceId: string; intentId: string | null } | null {
+  const match = String(body ?? "").match(
+    /<!--\s*t3-issue-decompose:\s*parent=(\d+)\s+slice=([a-z0-9-]+)(?:\s+intent=([a-zA-Z0-9_-]+))?\s*-->/,
+  );
+  return match
+    ? { parent: Number(match[1]), sliceId: match[2], intentId: match[3] ?? null }
+    : null;
 }
 
 export function isValidSliceId(id: string): boolean {
@@ -235,11 +305,138 @@ export function validateDecomposition(plan: ProposedPlan, input: ValidationInput
   if (expected.length > 0 && unresolved.size >= expected.length) {
     errors.push("Every original criterion is unresolved; meaningful decomposition is not possible.");
   }
+  // ---------------------------------------------------------------- semantic
+  // The slice-level mapping proves structure. The coverage audit proves that
+  // each constituent obligation survives verbatim and is tied to a concrete
+  // acceptance criterion, existing evidence, or an explicit unresolved entry.
+  const normalizeRequirementText = (value: string): string =>
+    String(value ?? "")
+      .toLowerCase()
+      .replace(/[\u201c\u201d\u201e\u00ab\u00bb]/g, '"')
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\u2013\u2014]/g, "-")
+      .replace(/\s+/g, " ")
+      .replace(/[.;:,]+$/g, "")
+      .trim();
+
+  const rows = plan.coverage ?? [];
+  const rowIds = new Set<string>();
+  const rowsByCriterion = new Map<string, CoverageObligation[]>();
+  for (const row of rows) {
+    if (!row.obligationId.trim()) errors.push("A coverage obligation has no obligationId.");
+    if (rowIds.has(row.obligationId)) errors.push(`Duplicate obligationId "${row.obligationId}".`);
+    rowIds.add(row.obligationId);
+    const criterion = expected.find((candidate) => candidate.id === row.criterionId);
+    if (!criterion) {
+      errors.push(`Coverage obligation ${row.obligationId} references unknown criterion "${row.criterionId}".`);
+      continue;
+    }
+    rowsByCriterion.set(criterion.id, [...(rowsByCriterion.get(criterion.id) ?? []), row]);
+    if (normalizeRequirementText(row.obligation).length < 12) {
+      errors.push(`Obligation ${row.obligationId} is too short to be a meaningful part of ${criterion.id}.`);
+    } else if (!normalizeRequirementText(criterion.text).includes(normalizeRequirementText(row.obligation))) {
+      errors.push(
+        `Obligation ${row.obligationId} is not a verbatim part of ${criterion.id}; do not narrow or reword the requirement.`,
+      );
+    }
+    if (!["positive", "negative", "security", "privacy", "evidence"].includes(row.kind)) {
+      errors.push(`Obligation ${row.obligationId} has unknown kind "${String(row.kind)}".`);
+    }
+    if (row.status === "assigned") {
+      const slice = slices.find((candidate) => candidate.id === row.sliceId);
+      if (!slice) {
+        errors.push(`Obligation ${row.obligationId} is assigned to unknown slice "${String(row.sliceId)}".`);
+        continue;
+      }
+      if (!slice.requirementsCovered.includes(criterion.id)) {
+        errors.push(`Slice "${slice.id}" must list ${criterion.id} in requirementsCovered for obligation ${row.obligationId}.`);
+      }
+      const acceptance = slice.acceptanceCriteria.map((item) => item.trim());
+      if (!row.acceptanceCriterion.trim() || !acceptance.includes(row.acceptanceCriterion.trim())) {
+        errors.push(
+          `Obligation ${row.obligationId} names an acceptance criterion that is not in slice "${slice.id}".`,
+        );
+      } else if (!/[a-z]{4,}/i.test(row.acceptanceCriterion) || /^(covers?|criterion)\s+C?\d+/i.test(row.acceptanceCriterion.trim())) {
+        errors.push(
+          `Obligation ${row.obligationId} points at a placeholder acceptance criterion; state the verifiable behaviour.`,
+        );
+      }
+    } else if (row.status === "already-verified") {
+      if (row.sliceId) errors.push(`Obligation ${row.obligationId} is already verified and cannot belong to a future slice.`);
+      if (row.evidence.length === 0 || row.evidence.some((item) => item.trim().length < 4)) {
+        errors.push(`Obligation ${row.obligationId} claims to be already verified without concrete evidence.`);
+      }
+    } else if (row.status === "unresolved") {
+      if (row.sliceId) errors.push(`Obligation ${row.obligationId} is unresolved and cannot belong to a future slice.`);
+      if (!unresolved.has(criterion.id)) {
+        errors.push(`Obligation ${row.obligationId} is unresolved but ${criterion.id} has no unresolvedRequirements entry.`);
+      }
+    } else {
+      errors.push(`Obligation ${row.obligationId} has unknown status "${String(row.status)}".`);
+    }
+  }
+
+  const compoundCriterion = (text: string): boolean => {
+    const parts = text
+      .split(";")
+      .map((part) => part.trim())
+      .filter((part) => part.split(/\s+/).length >= 3);
+    return parts.length >= 2 || /\b(and|or)\b/i.test(text) || /\s+e\s+/i.test(text);
+  };
+  const negativeCue = /\b(no|not|never|without|niente|non|senza|nessun[oa]?|prima di|before)\b/i;
+  const securityCue = /\b(security|sicurezza|auth|authentication|authorization|autorizzazione|consent|atto|act|credentials?|secrets?)\b/i;
+  const privacyCue = /\b(privacy|personal data|dati personali|pii|identifier|identifier[\w]*|member data)\b/i;
+  const proofCue = /\b(proof|prove|evidence|verification|verifica|test|rubric|rubrica|measure|misura|signed|firmat[oa]?|documentat[oa]?|persistent[ei]?)\b/i;
+
+  for (const criterion of expected) {
+    const criterionRows = rowsByCriterion.get(criterion.id) ?? [];
+    const kinds = new Set(criterionRows.map((row) => row.kind));
+    if (criterionRows.length === 0) {
+      errors.push(`Criterion ${criterion.id} has no semantic coverage obligation.`);
+      continue;
+    }
+    if (compoundCriterion(criterion.text) && criterionRows.length < 2) {
+      errors.push(`Criterion ${criterion.id} is compound; split it into at least two constituent obligations.`);
+    }
+    if (negativeCue.test(criterion.text) && !kinds.has("negative") && !kinds.has("security")) {
+      errors.push(`Criterion ${criterion.id} contains a negative obligation; record at least one negative or security obligation.`);
+    }
+    if (securityCue.test(criterion.text) && !kinds.has("security")) {
+      errors.push(`Criterion ${criterion.id} contains a security/authorization obligation; record it explicitly.`);
+    }
+    if (privacyCue.test(criterion.text) && !kinds.has("privacy")) {
+      errors.push(`Criterion ${criterion.id} contains a privacy obligation; record it explicitly.`);
+    }
+    if (proofCue.test(criterion.text) && !kinds.has("evidence")) {
+      errors.push(`Criterion ${criterion.id} requires proof or measurement; record an evidence obligation.`);
+    }
+  }
+
+  // Every structural mapping must have a concrete obligation behind it.
+  for (const slice of slices) {
+    for (const criterionId of slice.requirementsCovered ?? []) {
+      const hasObligation = rows.some(
+        (row) =>
+          row.criterionId === criterionId &&
+          row.sliceId === slice.id &&
+          row.status === "assigned",
+      );
+      if (!hasObligation) {
+        errors.push(`Slice "${slice.id}" lists ${criterionId} without a mapped semantic obligation.`);
+      }
+    }
+  }
+
   const uncovered = expected
     .map((criterion) => criterion.id)
-    .filter((id) => !coverage.has(id) && !unresolved.has(id));
+    .filter((id) => {
+      const criterionRows = rowsByCriterion.get(id) ?? [];
+      return !criterionRows.some((row) =>
+        ["assigned", "already-verified", "unresolved"].includes(row.status),
+      );
+    });
   for (const id of uncovered) {
-    errors.push(`Criterion ${id} is neither covered by a slice nor explicitly unresolved.`);
+    errors.push(`Criterion ${id} is neither assigned, already verified nor explicitly unresolved.`);
   }
   for (const criterion of expected) {
     const by = coverage.get(criterion.id) ?? [];
@@ -553,6 +750,8 @@ export function buildIssueBody(input: {
   parentUrl: string;
   slice: ProposedSlice;
   criteria: Criterion[];
+  coverage: CoverageObligation[];
+  intentId: string;
   dependencies: Array<{ id: string; number: number | null }>;
   existingBlockers: number[];
 }): string {
@@ -563,8 +762,11 @@ export function buildIssueBody(input: {
     ),
     ...input.existingBlockers.map((blocker) => `- #${blocker}`),
   ];
+  const obligations = input.coverage.filter(
+    (row) => row.sliceId === input.slice.id && row.status === "assigned",
+  );
   return [
-    markerFor(input.parent, input.slice.id),
+    markerFor(input.parent, input.slice.id, input.intentId),
     "## Parent",
     `#${input.parent} — ${input.parentTitle}`,
     input.parentUrl,
@@ -583,6 +785,14 @@ export function buildIssueBody(input: {
     "",
     "## Original requirements",
     ...covered.map((criterion) => `- ${criterion.id}: ${criterion.text}`),
+    "",
+    "## Requirement coverage",
+    ...(obligations.length > 0
+      ? obligations.flatMap((row) => [
+          `- ${row.obligationId} (${row.kind}, ${row.criterionId}): ${row.obligation}`,
+          `  Acceptance: ${row.acceptanceCriterion}`,
+        ])
+      : ["- No constituent obligation was mapped to this slice."]),
     "",
     "## Constraints",
     ...(input.slice.constraints.length > 0 ? input.slice.constraints.map((item) => `- ${item}`) : ["- Preserve accepted architectural decisions."]),

@@ -10,15 +10,18 @@ import { join } from "node:path";
 import {
   DEFAULT_LABELS,
   assessmentFresh,
+  bodyFingerprint,
   buildIssueBody,
   classifySlices,
   decompositionGuard,
   issueLeaseKey,
   labelsForSlice,
   leaseDecision,
-  markerFor,
   normalizeRepository,
+  parseMarker,
   planPublication,
+  publicationIntentId,
+  publicationRecoveryDecision,
   publicationKey,
   publicationOutcome,
   sliceRecordKey,
@@ -26,17 +29,17 @@ import {
   type ExistingChild,
   type ProposedPlan,
   type ValidationReport,
-} from "./issue-decompose/decompose-core.ts";
-import { gatherDecomposeContext, readParentState } from "./issue-decompose/context.ts";
+} from "./issue-decompose/decompose-core-v2.ts";
+import { gatherDecomposeContext, readParentState } from "./issue-decompose/context-v2.ts";
 import {
   addBlockedBy,
   createIssue,
-  findMarkerChild,
+  findIssueByIntent,
   issueNodeId,
   linkSubIssue,
   readIssueState,
   verifyRelationships,
-} from "./issue-decompose/github.ts";
+} from "./issue-decompose/github-v2.ts";
 import { assessWorkflowV8 } from "./issue-assess/definition.ts";
 
 const { workflow, step, agent, invoke, title, tags, subject, runs, store } = T3;
@@ -323,9 +326,21 @@ const SliceSchema = Schema.Struct({
   reuseIssue: Schema.optional(Schema.NullOr(Schema.Number)),
 });
 
+const CoverageSchema = Schema.Struct({
+  criterionId: Schema.String,
+  obligationId: Schema.String,
+  obligation: Schema.String,
+  kind: Schema.Literals(["positive", "negative", "security", "privacy", "evidence"]),
+  status: Schema.Literals(["assigned", "already-verified", "unresolved"]),
+  sliceId: Schema.NullOr(Schema.String),
+  acceptanceCriterion: Schema.String,
+  evidence: Schema.Array(Schema.String),
+});
+
 const PlanSchema = Schema.Struct({
   summary: Schema.String,
   criteria: Schema.Array(CriterionSchema),
+  coverage: Schema.Array(CoverageSchema),
   slices: Schema.Array(SliceSchema),
   unresolvedRequirements: Schema.Array(
     Schema.Struct({ criterionId: Schema.String, reason: Schema.String }),
@@ -340,6 +355,20 @@ const ReviewSchema = Schema.Struct({
   coverageGaps: Schema.Array(Schema.String),
   oversizedSlices: Schema.Array(Schema.String),
   confidence: Schema.Literals(["low", "medium", "high"]),
+});
+
+const AuditSchema = Schema.Struct({
+  ok: Schema.Boolean,
+  narrowed: Schema.Array(
+    Schema.Struct({ criterionId: Schema.String, obligation: Schema.String, problem: Schema.String }),
+  ),
+  missingObligations: Schema.Array(
+    Schema.Struct({ criterionId: Schema.String, obligation: Schema.String }),
+  ),
+  missingVerification: Schema.Array(
+    Schema.Struct({ criterionId: Schema.String, problem: Schema.String }),
+  ),
+  notes: Schema.String,
 });
 
 const ValidationSchema = Schema.Struct({
@@ -382,20 +411,36 @@ const SliceOutcomeSchema = Schema.Struct({
   errors: Schema.Array(Schema.String),
 });
 
+const LeaseRecord = Schema.Struct({
+  runId: Schema.String,
+  owner: Schema.String,
+  acquiredAt: Schema.String,
+  heartbeatAt: Schema.String,
+  leaseUntil: Schema.String,
+});
+
 const SliceRecord = Schema.Struct({
-  number: Schema.Number,
+  phase: Schema.Literals(["intent", "created", "unresolved"]),
+  intentId: Schema.String,
+  title: Schema.String,
+  bodySha: Schema.String,
+  number: Schema.NullOr(Schema.Number),
   url: Schema.String,
-  createdAt: Schema.String,
+  nodeId: Schema.NullOr(Schema.String),
+  runId: Schema.String,
+  updatedAt: Schema.String,
   baseSha: Schema.String,
 });
 
 const PublicationSliceSchema = Schema.Struct({
   ok: Schema.Boolean,
   id: Schema.String,
+  nodeId: Schema.NullOr(Schema.String),
   number: Schema.NullOr(Schema.Number),
   url: Schema.String,
   created: Schema.Boolean,
   reused: Schema.Boolean,
+  recovered: Schema.Boolean,
   linked: Schema.Boolean,
   blockedBy: Schema.Array(Schema.Number),
   skippedLabels: Schema.Array(Schema.String),
@@ -439,6 +484,7 @@ const ResultSchema = Schema.Struct({
       }),
     ),
     unresolved: Schema.Array(Schema.Struct({ criterionId: Schema.String, reason: Schema.String })),
+    coverage: Schema.Array(CoverageSchema),
   }),
   plan: Schema.NullOr(
     Schema.Struct({
@@ -450,6 +496,22 @@ const ResultSchema = Schema.Struct({
     }),
   ),
   validation: ValidationSchema,
+  semanticAudit: Schema.NullOr(
+    Schema.Struct({
+      ok: Schema.Boolean,
+      attempts: Schema.Number,
+      narrowed: Schema.Array(
+        Schema.Struct({ criterionId: Schema.String, obligation: Schema.String, problem: Schema.String }),
+      ),
+      missingObligations: Schema.Array(
+        Schema.Struct({ criterionId: Schema.String, obligation: Schema.String }),
+      ),
+      missingVerification: Schema.Array(
+        Schema.Struct({ criterionId: Schema.String, problem: Schema.String }),
+      ),
+      notes: Schema.String,
+    }),
+  ),
   publication: Schema.Struct({
     mode: Schema.Literals(["publish", "preview"]),
     complete: Schema.Boolean,
@@ -461,6 +523,8 @@ const ResultSchema = Schema.Struct({
     skippedLabels: Schema.Array(Schema.String),
     missingChildren: Schema.Array(Schema.Number),
     missingBlocks: Schema.Array(Schema.Struct({ child: Schema.Number, blocker: Schema.Number })),
+    recovered: Schema.Array(Schema.Struct({ sliceId: Schema.String, number: Schema.Number, url: Schema.String })),
+    pending: Schema.Array(Schema.Struct({ sliceId: Schema.String, intentId: Schema.String, reason: Schema.String })),
   }),
   actionable: Schema.Array(Schema.Struct({ id: Schema.String, title: Schema.String, number: Schema.NullOr(Schema.Number), url: Schema.String })),
   blocked: Schema.Array(Schema.Struct({ id: Schema.String, title: Schema.String, reasons: Schema.Array(Schema.String) })),
@@ -654,10 +718,22 @@ function draftBrief(input: {
     "- If an open sub-issue already covers a slice, set reuseIssue to its number instead of creating a duplicate.",
     `- Produce between 2 and ${input.maxSlices} slices.`,
     "",
+    "## Semantic coverage audit (required)",
+    "Coverage is not a list of criterion ids. Return one row per constituent obligation, so a reader can see every part of every requirement inside a concrete acceptance criterion.",
+    "- obligationId: stable id such as C1.1, C1.2.",
+    "- obligation: copy a contiguous **verbatim** substring of the original criterion text (at least 12 characters). Never translate, summarise or paraphrase it.",
+    "- kind: positive | negative | security | privacy | evidence.",
+    "- status: assigned | already-verified | unresolved.",
+    "- assigned: sliceId plus acceptanceCriterion copied exactly from that slice's acceptanceCriteria. The criterion must state the verifiable behaviour; 'Covers C1' is a placeholder and is rejected.",
+    "- already-verified: use only when existing repository evidence already proves the obligation; give concrete evidence (path or command) and no sliceId. Do not create a ticket for verified work.",
+    "- unresolved: no sliceId, and the same criterion must appear in unresolvedRequirements with a reason.",
+    "- Negative obligations (no / never / without / niente / non / senza), security or authorization constraints, privacy invariants and proof/measurement duties each need their own row of the matching kind.",
+    "- Compound criteria (separated by ';', 'and' or a standalone 'e') need at least two rows. Example for C1 above: the rubric threshold, its negatives, the external professional source, and persistent evidence are four obligations, not one.",
+    "",
     "## Required output",
-    "Return the plan: summary, criteria (echoed or derived), slices with all scope/acceptance/verification/dependency/authorization/blocker/affected-area fields, unresolvedRequirements, confidence and notes.",
+    "Return the plan: summary, criteria, coverage rows, slices with all scope/acceptance/verification/dependency/authorization/blocker/affected-area fields, unresolvedRequirements, confidence and notes.",
     "Every slice needs: id (lowercase slug), title (<=120 chars), objective, scope, exclusions, acceptanceCriteria, requirementsCovered (criterion ids), constraints, verification, dependencies, existingBlockers, humanAuthorization, externalBlockers, affectedAreas, changesSharedInterface, specStatus (ready|needs-info|human-only), needsInfoReason, reuseIssue.",
-    "Cover every original criterion exactly once across slices, or list it in unresolvedRequirements with a reason.",
+    "Every authoritative criterion needs at least one coverage row; every slice acceptance criterion must be the target of at least one assigned obligation.",
   ].join("\n");
 }
 
@@ -676,6 +752,7 @@ function revisionBrief(problems: string[], warnings: string[], extra: string[] =
     "",
     "Return the complete corrected plan in the same schema. Keep every valid slice; change only what is needed.",
     "Do not drop an original criterion to make validation pass: cover it or mark it unresolved with a real reason.",
+    "If an audit objection is a genuine open product decision, or the obligation is impossible under the cited schema, policy or authorization, mark that obligation unresolved and add the decision to unresolvedRequirements and the slice's humanAuthorization or externalBlockers. Never invent a database policy, a service role, a credential or a human approval to make the audit pass.",
   ].join("\n");
 }
 
@@ -711,6 +788,52 @@ function reviewBrief(input: {
   ].join("\n");
 }
 
+function auditBrief(input: {
+  issue: any;
+  criteria: Array<{ id: string; text: string }>;
+  plan: ProposedPlan;
+}): string {
+  return [
+    "You are auditing your own decomposition for semantic requirement coverage. Change nothing yet.",
+    "A deterministic check already confirmed that the ids and links are structurally valid. Your job is to decide whether the generated acceptance criteria really deliver every obligation.",
+    "",
+    `Parent issue: #${input.issue.number} — ${input.issue.title}`,
+    "",
+    "## Original requirements (verbatim, authoritative)",
+    input.criteria.map((criterion) => `- ${criterion.id}: ${criterion.text}`).join("\n"),
+    "",
+    "## Coverage audit",
+    JSON.stringify(input.plan.coverage, null, 2).slice(0, 16_000) || "(none)",
+    "",
+    "## Slices and their acceptance criteria",
+    input.plan.slices
+      .map((slice) =>
+        [
+          `### ${slice.id}: ${slice.title}`,
+          "Acceptance criteria:",
+          ...slice.acceptanceCriteria.map((criterion) => `- ${criterion}`),
+          "Verification:",
+          ...slice.verification.map((item) => `- ${item}`),
+          "Dependencies: " + (slice.dependencies.join(", ") || "none"),
+          "External blockers: " + (slice.externalBlockers.join("; ") || "none"),
+        ].join("\n"),
+      )
+      .join("\n\n")
+      .slice(0, 22_000),
+    "",
+    "Flag a problem when:",
+    "- a requirement or one of its compound parts is only referenced by id and not genuinely restated as a verifiable acceptance criterion;",
+    "- a negative obligation (no invented results, no writes before an act), a security/authorization constraint, or a privacy invariant is missing or softened;",
+    "- required proof, measurement, signing or persistence evidence disappeared;",
+    "- a blocked obligation is presented as deliverable instead of unresolved;",
+    "- an obligation is narrowed or replaced with a weaker claim;",
+    "- already-verified work is being re-ticketed, or assigned work is claimed as already verified.",
+    "",
+    "Return ok=true only when every obligation is genuinely represented, explicitly unresolved, or backed by existing evidence.",
+    "Return narrowed, missingObligations and missingVerification with concrete references; notes may explain a judgment call.",
+  ].join("\n");
+}
+
 function parentChangedReasons(context: any, fresh: any): string[] {
   const reasons: string[] = [];
   if (!fresh.ok || !fresh.parent) return ["parent issue could not be re-read"];
@@ -735,7 +858,10 @@ function sliceOutcomes(
   if (!plan) return [];
   return plan.slices.map((slice) => {
     const result = published[slice.id];
-    const existing = children.find((child) => child.marker?.endsWith(`slice=${slice.id}`));
+    const existing = children.find((child) => {
+      const marker = child.marker ? parseMarker(child.marker) : null;
+      return marker?.sliceId === slice.id;
+    });
     return {
       id: slice.id,
       title: slice.title,
@@ -778,9 +904,10 @@ function makeFailure(payload: any, message: string, assessedAt: string, context?
     outcome: "inconclusive",
     rationale: message,
     assessment: { source: "none", fresh: false, staleReasons: [message], outcome: "none", confidence: "low" },
-    requirements: { basis: "agent", criteria: [], unresolved: [] },
+    requirements: { basis: "agent", criteria: [], unresolved: [], coverage: [] },
     plan: null,
     validation: { ok: false, errors: [message], warnings: [], uncovered: [], unknownCoverage: [], order: [], coverage: [] },
+    semanticAudit: null,
     publication: {
       mode: payload.publication?.mode ?? "publish",
       complete: false,
@@ -792,6 +919,8 @@ function makeFailure(payload: any, message: string, assessedAt: string, context?
       skippedLabels: [],
       missingChildren: [],
       missingBlocks: [],
+      recovered: [],
+      pending: [],
     },
     actionable: [],
     blocked: [],
@@ -814,18 +943,12 @@ function makeFailure(payload: any, message: string, assessedAt: string, context?
 export default workflow(
   "issue-decompose",
   {
-    version: 1,
+    version: 2,
     payload: Payload,
     returns: ResultSchema,
     onEnd: (payload: any, end: { id: string }) =>
       Effect.gen(function* () {
-        const lease = store.entry(issueLeaseKey(payload.repository, payload.issue), Schema.Struct({
-          runId: Schema.String,
-          owner: Schema.String,
-          acquiredAt: Schema.String,
-          heartbeatAt: Schema.String,
-          leaseUntil: Schema.String,
-        }));
+        const lease = store.entry(issueLeaseKey(payload.repository, payload.issue), LeaseRecord);
         yield* lease.update((current) => {
           const value = Option.getOrUndefined(current);
           if (!value || value.runId !== end.id) return value;
@@ -901,13 +1024,7 @@ export default workflow(
           }),
         },
         Effect.gen(function* () {
-          const entry = store.entry(issueLeaseKey(payload.repository, payload.issue), Schema.Struct({
-            runId: Schema.String,
-            owner: Schema.String,
-            acquiredAt: Schema.String,
-            heartbeatAt: Schema.String,
-            leaseUntil: Schema.String,
-          }));
+          const entry = store.entry(issueLeaseKey(payload.repository, payload.issue), LeaseRecord);
           const now = Date.now();
           const at = new Date(now).toISOString();
           const result = yield* entry.update((current) => {
@@ -1167,6 +1284,21 @@ export default workflow(
       });
     };
 
+    const requirementsSummary = () => ({
+      basis: criteriaSelection.basis,
+      criteria: criteria.map((criterion) => ({
+        id: criterion.id,
+        text: criterion.text,
+        coveredBy:
+          validation.coverage.find((entry) => entry.criterionId === criterion.id)?.slices ?? [],
+        unresolvedReason:
+          validation.coverage.find((entry) => entry.criterionId === criterion.id)?.unresolvedReason ??
+          null,
+      })),
+      unresolved: plan.unresolvedRequirements,
+      coverage: plan.coverage,
+    });
+
     let validation: ValidationReport = yield* step(
       "validate",
       { returns: ValidationSchema },
@@ -1255,42 +1387,103 @@ export default workflow(
       }
     }
 
-    if (!validation.ok) {
-      models[0] = { ...models[0], available: true };
-      return {
-        ...makeFailure(payload, `The proposed decomposition did not pass validation: ${validation.errors.slice(0, 5).join("; ")}`, clock.assessedAt, context),
-        assessment: {
-          source: assessmentSource,
-          fresh: true,
-          staleReasons,
-          outcome: String(assessment?.outcome ?? "unknown"),
-          confidence: String(assessment?.confidence ?? "low"),
-        },
-        requirements: {
-          basis: criteriaSelection.basis,
-          criteria: criteria.map((criterion) => ({
-            id: criterion.id,
-            text: criterion.text,
-            coveredBy: validation.coverage.find((entry) => entry.criterionId === criterion.id)?.slices ?? [],
-            unresolvedReason: validation.coverage.find((entry) => entry.criterionId === criterion.id)?.unresolvedReason ?? null,
-          })),
-          unresolved: plan.unresolvedRequirements,
-        },
-        validation,
-        plan: {
-          summary: plan.summary,
-          confidence: plan.confidence,
-          order: validation.order,
-          dependencyGraph: plan.slices.flatMap((slice) =>
-            slice.dependencies.map((dependency) => ({ from: slice.id, to: dependency })),
+    // Same-agent semantic audit: the deterministic validator proves structure;
+    // this turn proves every constituent obligation survived into a concrete
+    // acceptance criterion (or is explicitly unresolved/already verified).
+    let semanticAudit: any = null;
+    let auditAttempts = 0;
+    if (validation.ok) {
+      while (auditAttempts < 2) {
+        auditAttempts += 1;
+        const audited = yield* agent.try(`semantic-audit-${auditAttempts}`, {
+          thread: draft.thread,
+          timeout: `${timeoutMinutes} minutes`,
+          returns: AuditSchema,
+          brief: auditBrief({ issue: context.base.issue, criteria, plan }),
+        });
+        if (audited.outcome === "failed") {
+          limitations.push(
+            `Semantic coverage audit unavailable: ${audited.reason}. Only deterministic coverage was verified.`,
+          );
+          break;
+        }
+        semanticAudit = audited.value;
+        if (semanticAudit.ok) break;
+        const findings = [
+          ...semanticAudit.narrowed.map(
+            (item: any) => `${item.criterionId}: ${item.obligation} — ${item.problem}`,
           ),
-          slices: sliceOutcomes(plan, {}, mapping, context.parent.children),
-        },
-        skill: { requested: skill.requested, path: skill.path, available: skill.available, loadedByAgent: false, mode: skill.mode },
-        models,
-        limitations,
-        nextAction: "Revise the plan or resolve the deterministic validation errors before publishing.",
-      };
+          ...semanticAudit.missingObligations.map(
+            (item: any) => `${item.criterionId}: missing obligation ${item.obligation}`,
+          ),
+          ...semanticAudit.missingVerification.map(
+            (item: any) => `${item.criterionId}: verification problem ${item.problem}`,
+          ),
+        ];
+        if (revisionAttempts >= maxRevisionAttempts) break;
+        revisionAttempts += 1;
+        const revised = yield* agent.try(`revise-audit-${revisionAttempts}`, {
+          thread: draft.thread,
+          timeout: `${timeoutMinutes} minutes`,
+          returns: PlanSchema,
+          brief: revisionBrief([], [], findings),
+        });
+        if (revised.outcome === "failed") {
+          limitations.push(`Audit-driven revision failed: ${revised.reason}`);
+          break;
+        }
+        plan = revised.value as any;
+        validation = yield* step(
+          `validate-audit-${revisionAttempts}`,
+          { returns: ValidationSchema },
+          Effect.sync(() => validate(plan)),
+        );
+        if (!validation.ok) break;
+      }
+    }
+
+    const rejected = (message: string) => ({
+      ...makeFailure(payload, message, clock.assessedAt, context),
+      assessment: {
+        source: assessmentSource,
+        fresh: true,
+        staleReasons,
+        outcome: String(assessment?.outcome ?? "unknown"),
+        confidence: String(assessment?.confidence ?? "low"),
+      },
+      requirements: requirementsSummary(),
+      validation,
+      plan: {
+        summary: plan.summary,
+        confidence: plan.confidence,
+        order: validation.order,
+        dependencyGraph: plan.slices.flatMap((slice) =>
+          slice.dependencies.map((dependency) => ({ from: slice.id, to: dependency })),
+        ),
+        slices: sliceOutcomes(plan, {}, mapping, context.parent.children),
+      },
+      semanticAudit: semanticAudit ? { ...semanticAudit, attempts: auditAttempts } : null,
+      skill: {
+        requested: skill.requested,
+        path: skill.path,
+        available: skill.available,
+        loadedByAgent: false,
+        mode: skill.mode,
+      },
+      models,
+      limitations,
+      nextAction: message,
+    });
+
+    if (!validation.ok) {
+      return rejected(
+        `The proposed decomposition did not pass validation: ${validation.errors.slice(0, 5).join("; ")}`,
+      );
+    }
+    if (semanticAudit && !semanticAudit.ok) {
+      return rejected(
+        "The semantic coverage audit rejected the plan: a requirement is missing, narrowed or unverified.",
+      );
     }
 
     // ------------------------------------------------------------ preflight
@@ -1360,6 +1553,7 @@ export default workflow(
           outcome: String(assessment?.outcome ?? "unknown"),
           confidence: String(assessment?.confidence ?? "low"),
         },
+        requirements: requirementsSummary(),
         validation,
         plan: {
           summary: plan.summary,
@@ -1382,6 +1576,7 @@ export default workflow(
     // ----------------------------------------------------------- publication
     const published: Record<string, any> = {};
     const failed: string[] = [];
+    const recovered: Array<{ sliceId: string; number: number; url: string }> = [];
     const skippedLabels = new Set<string>();
     let publicationStopped = false;
 
@@ -1390,13 +1585,7 @@ export default workflow(
         "heartbeat",
         { returns: Schema.Struct({ owned: Schema.Boolean, holder: Schema.String }) },
         Effect.gen(function* () {
-          const entry = store.entry(issueLeaseKey(payload.repository, payload.issue), Schema.Struct({
-            runId: Schema.String,
-            owner: Schema.String,
-            acquiredAt: Schema.String,
-            heartbeatAt: Schema.String,
-            leaseUntil: Schema.String,
-          }));
+          const entry = store.entry(issueLeaseKey(payload.repository, payload.issue), LeaseRecord);
           const now = Date.now();
           const result = yield* entry.update((current) => {
             const value = Option.getOrUndefined(current);
@@ -1416,91 +1605,189 @@ export default workflow(
         };
       }
 
+      // Resolve existing blockers once for the whole batch instead of per slice.
+      const existingBlockerNumbers = [...new Set(plan.slices.flatMap((slice) => slice.existingBlockers))];
+      const existingBlockerNodes: Record<string, string> =
+        existingBlockerNumbers.length > 0
+          ? yield* step(
+              "resolve-blockers",
+              { returns: Schema.Record(Schema.String, Schema.String) },
+              Effect.gen(function* () {
+                const nodes: Record<string, string> = {};
+                for (const blocker of existingBlockerNumbers) {
+                  const node = yield* io(() => issueNodeId(payload.repository, blocker));
+                  if (!node) throw new Error(`existing blocker #${blocker} node id unavailable`);
+                  nodes[String(blocker)] = node;
+                }
+                return nodes;
+              }),
+            )
+          : {};
+
       for (const sliceId of validation.order) {
         if (publicationStopped) break;
         const slice = plan.slices.find((candidate) => candidate.id === sliceId);
         if (!slice) continue;
         const dependencyNumbers: Record<string, number> = {};
+        const dependencyNodeIds: Record<string, string> = {};
         for (const dependency of slice.dependencies) {
-          const number = published[dependency]?.number;
-          if (number) dependencyNumbers[dependency] = number;
+          const value = published[dependency];
+          if (value?.number) dependencyNumbers[dependency] = value.number;
+          if (value?.nodeId) dependencyNodeIds[dependency] = value.nodeId;
         }
         const result = yield* step(
           `publish-${slice.id}`,
           { returns: PublicationSliceSchema },
           Effect.gen(function* () {
+            const intentId = publicationIntentId(payload.repository, payload.issue, slice.id, slice.title);
             const errors: string[] = [];
             let number: number | null = slice.reuseIssue ?? null;
             let url = "";
+            let nodeId: string | null = null;
             let created = false;
             let reused = Boolean(slice.reuseIssue);
+            let recoveredFromIntent = false;
             let linked = false;
             const blockedBy: number[] = [];
             const labels = [...new Set([...labelsForSlice(slice, mapping), ...inherited])];
-            const record = store.entry(
-              sliceRecordKey(payload.repository, payload.issue, slice.id),
-              SliceRecord,
-            );
+            const record = store.entry(sliceRecordKey(payload.repository, payload.issue, slice.id), SliceRecord);
+            const persisted = Option.getOrUndefined(yield* record.get);
+            const now = () => new Date().toISOString();
             const failure = (message: string) => ({
               ok: false,
               id: slice.id,
+              nodeId,
               number,
               url,
               created,
               reused,
+              recovered: recoveredFromIntent,
               linked: false,
               blockedBy,
               skippedLabels: [] as string[],
               errors: [message],
             });
 
-            // The store is the authoritative recovery identity: it is written
-            // immediately after create, before the link, so a crash between
-            // the two does not produce a duplicate on resume.
+            if (persisted && persisted.intentId !== intentId) {
+              return failure(
+                `stored publication record belongs to intent ${persisted.intentId}, not ${intentId}`,
+              );
+            }
+            if (persisted?.phase === "created" && persisted.number) {
+              number = persisted.number;
+              url = persisted.url;
+              nodeId = persisted.nodeId;
+              reused = true;
+            }
+
+            // Native children are the cheapest stable identity when the store
+            // was lost between create and record.
             if (!number) {
-              const stored = Option.getOrUndefined(yield* record.get);
-              if (stored) {
-                number = stored.number;
-                url = stored.url;
+              const child = preflight.parent.children.find((candidate) => {
+                const marker = candidate.marker ? parseMarker(candidate.marker) : null;
+                return (
+                  marker?.sliceId === slice.id &&
+                  marker.parent === payload.issue &&
+                  (marker.intentId === null || marker.intentId === intentId)
+                );
+              });
+              if (child) {
+                number = child.number;
+                url = child.url;
                 reused = true;
+                recoveredFromIntent = true;
               }
             }
 
+            // Always reconcile the stable intent before creating. Repository
+            // enumeration replaced the search API, which returned 404 here.
             if (!number) {
-              const existing = yield* io(() =>
-                findMarkerChild({
+              const found = yield* io(() =>
+                findIssueByIntent({
                   repository: payload.repository,
                   parent: payload.issue,
                   sliceId: slice.id,
-                  markerPattern: markerFor(payload.issue, slice.id),
+                  intentId,
+                  title: slice.title,
+                  maxPages: 1,
                 }),
               );
-              if (existing) {
-                number = existing.number;
-                url = existing.url;
+              if (!found.ok) {
+                throw new Error(`recovery lookup failed for ${slice.id}: ${found.error ?? "unknown error"}`);
+              }
+              if (found.ambiguous) {
+                throw new Error(`ambiguous recovery for ${slice.id}: ${found.error ?? "multiple matches"}`);
+              }
+              if (found.found) {
+                number = found.found.number;
+                url = found.found.url;
+                nodeId = found.found.nodeId;
                 reused = true;
+                recoveredFromIntent = true;
+                yield* record.set({
+                  phase: "created",
+                  intentId,
+                  title: slice.title,
+                  bodySha: "recovered",
+                  number,
+                  url,
+                  nodeId,
+                  runId: run.id,
+                  updatedAt: now(),
+                  baseSha: context.base.baseSha,
+                });
               }
             }
 
             if (number) {
               const state = yield* io(() => readIssueState(payload.repository, number as number));
-              if (state !== null && state.toUpperCase() !== "OPEN") {
+              if (state === null) {
+                throw new Error(`could not verify the state of the recovered issue #${number}; refusing to continue`);
+              }
+              if (state.toUpperCase() !== "OPEN") {
                 return failure(`existing child #${number} is ${state}; refusing to reuse closed work`);
               }
-            }
-
-            if (!number) {
+              if (!nodeId) nodeId = yield* io(() => issueNodeId(payload.repository, number as number));
+            } else {
+              const recovery = publicationRecoveryDecision({
+                phase: persisted?.phase ?? null,
+                remoteFound: false,
+                nativeChildFound: false,
+                ambiguous: false,
+              });
+              if (recovery === "stop") {
+                throw new Error(
+                  `a previous attempt for ${slice.id} may have created an issue (intent ${intentId}), but no matching issue was found; refusing to create a duplicate`,
+                );
+              }
               const body = buildIssueBody({
                 parent: payload.issue,
                 parentTitle: preflight.parent.title,
                 parentUrl: preflight.parent.url,
                 slice,
                 criteria,
+                coverage: plan.coverage,
+                intentId,
                 dependencies: slice.dependencies.map((dependency) => ({
                   id: dependency,
                   number: dependencyNumbers[dependency] ?? null,
                 })),
                 existingBlockers: slice.existingBlockers,
+              });
+              const bodySha = bodyFingerprint(body);
+              // Persist the intent before the remote call. The phase is the
+              // only thing that tells a resumed run an attempt may exist.
+              yield* record.set({
+                phase: "intent",
+                intentId,
+                title: slice.title,
+                bodySha,
+                number: null,
+                url: "",
+                nodeId: null,
+                runId: run.id,
+                updatedAt: now(),
+                baseSha: context.base.baseSha,
               });
               const createdIssue = yield* io(() =>
                 createIssue({
@@ -1514,28 +1801,88 @@ export default workflow(
               );
               for (const label of createdIssue.skippedLabels) skippedLabels.add(label);
               if (!createdIssue.ok || !createdIssue.number || !createdIssue.nodeId) {
-                throw new Error(`creating slice ${slice.id} failed: ${createdIssue.error ?? "unknown error"}`);
+                yield* record.update((current) => {
+                  const value = Option.getOrUndefined(current);
+                  return value ? { ...value, phase: "unresolved" as const, updatedAt: now() } : value;
+                });
+                const reconciled = yield* io(() =>
+                  findIssueByIntent({
+                    repository: payload.repository,
+                    parent: payload.issue,
+                    sliceId: slice.id,
+                    intentId,
+                    title: slice.title,
+                    maxPages: 1,
+                  }),
+                );
+                if (reconciled.ok && !reconciled.ambiguous && reconciled.found) {
+                  number = reconciled.found.number;
+                  url = reconciled.found.url;
+                  nodeId = reconciled.found.nodeId;
+                  reused = true;
+                  recoveredFromIntent = true;
+                  yield* record.set({
+                    phase: "created",
+                    intentId,
+                    title: slice.title,
+                    bodySha,
+                    number,
+                    url,
+                    nodeId,
+                    runId: run.id,
+                    updatedAt: now(),
+                    baseSha: context.base.baseSha,
+                  });
+                } else {
+                  throw new Error(
+                    `creation outcome for ${slice.id} is ambiguous; intent ${intentId} is persisted and no matching issue was found. Refusing to retry.`,
+                  );
+                }
+              } else {
+                number = createdIssue.number;
+                url = createdIssue.url;
+                nodeId = createdIssue.nodeId;
+                created = true;
+                yield* record.set({
+                  phase: "created",
+                  intentId,
+                  title: slice.title,
+                  bodySha,
+                  number,
+                  url,
+                  nodeId,
+                  runId: run.id,
+                  updatedAt: now(),
+                  baseSha: context.base.baseSha,
+                });
               }
-              number = createdIssue.number;
-              url = createdIssue.url;
-              created = true;
+            }
+
+            if (!nodeId) throw new Error(`issue #${number} node id unavailable`);
+
+            // A recovered native child or an adopted intent is promoted to a
+            // durable created identity before linking.
+            if (!created && number) {
               yield* record.set({
+                phase: "created",
+                intentId,
+                title: slice.title,
+                bodySha: "recovered",
                 number,
                 url,
-                createdAt: new Date().toISOString(),
+                nodeId,
+                runId: run.id,
+                updatedAt: now(),
                 baseSha: context.base.baseSha,
               });
             }
-
-            const nodeId = yield* io(() => issueNodeId(payload.repository, number as number));
-            if (!nodeId) throw new Error(`issue #${number} node id unavailable`);
 
             const alreadyChild = preflight.parent.children.some((child) => child.number === number);
             const link = yield* io(() =>
               linkSubIssue({
                 repository: payload.repository,
                 parentNodeId: preflight.parent.nodeId,
-                childNodeId: nodeId,
+                childNodeId: nodeId as string,
                 alreadyChild,
               }),
             );
@@ -1544,23 +1891,22 @@ export default workflow(
 
             for (const dependency of slice.dependencies) {
               const blockerNumber = dependencyNumbers[dependency];
-              if (!blockerNumber) {
+              const blockerNode = dependencyNodeIds[dependency];
+              if (!blockerNumber || !blockerNode) {
                 errors.push(`dependency ${dependency} was not published before ${slice.id}`);
                 continue;
               }
-              const blockerNode = yield* io(() => issueNodeId(payload.repository, blockerNumber));
-              if (!blockerNode) throw new Error(`dependency #${blockerNumber} node id unavailable`);
               const blocked = yield* io(() =>
-                addBlockedBy({ issueNodeId: nodeId, blockingNodeId: blockerNode }),
+                addBlockedBy({ issueNodeId: nodeId as string, blockingNodeId: blockerNode }),
               );
               if (!blocked.ok) throw new Error(`blocked-by #${blockerNumber} failed: ${blocked.error ?? "unknown error"}`);
               blockedBy.push(blockerNumber);
             }
             for (const blockerNumber of slice.existingBlockers) {
-              const blockerNode = yield* io(() => issueNodeId(payload.repository, blockerNumber));
+              const blockerNode = existingBlockerNodes[String(blockerNumber)];
               if (!blockerNode) throw new Error(`existing blocker #${blockerNumber} node id unavailable`);
               const blocked = yield* io(() =>
-                addBlockedBy({ issueNodeId: nodeId, blockingNodeId: blockerNode }),
+                addBlockedBy({ issueNodeId: nodeId as string, blockingNodeId: blockerNode }),
               );
               if (!blocked.ok) throw new Error(`blocked-by #${blockerNumber} failed: ${blocked.error ?? "unknown error"}`);
               blockedBy.push(blockerNumber);
@@ -1569,10 +1915,12 @@ export default workflow(
             return {
               ok: errors.length === 0,
               id: slice.id,
+              nodeId,
               number,
               url,
               created,
               reused,
+              recovered: recoveredFromIntent,
               linked,
               blockedBy,
               skippedLabels: [],
@@ -1582,12 +1930,33 @@ export default workflow(
         );
         published[slice.id] = result;
         for (const label of result.skippedLabels) skippedLabels.add(label);
+        if (result.recovered && result.number) {
+          recovered.push({ sliceId: result.id, number: result.number, url: result.url });
+        }
         if (!result.ok) {
           failed.push(`${slice.id}: ${result.errors.join("; ")}`);
           publicationStopped = true;
         }
       }
     }
+
+    const pending =
+      mode === "publish"
+        ? validation.order
+            .filter((id) => !published[id]?.number)
+            .map((id) => ({
+              sliceId: id,
+              intentId: publicationIntentId(
+                payload.repository,
+                payload.issue,
+                id,
+                plan.slices.find((slice) => slice.id === id)?.title ?? "",
+              ),
+              reason:
+                failed.find((entry) => entry.startsWith(`${id}:`)) ??
+                "not attempted because publication stopped",
+            }))
+        : [];
 
     const expectedChildren = Object.values(published)
       .map((value: any) => value.number)
@@ -1718,16 +2087,7 @@ export default workflow(
         outcome: String(assessment?.outcome ?? "unknown"),
         confidence: String(assessment?.confidence ?? "low"),
       },
-      requirements: {
-        basis: criteriaSelection.basis,
-        criteria: criteria.map((criterion) => ({
-          id: criterion.id,
-          text: criterion.text,
-          coveredBy: validation.coverage.find((entry) => entry.criterionId === criterion.id)?.slices ?? [],
-          unresolvedReason: validation.coverage.find((entry) => entry.criterionId === criterion.id)?.unresolvedReason ?? null,
-        })),
-        unresolved: plan.unresolvedRequirements,
-      },
+      requirements: requirementsSummary(),
       plan: {
         summary: plan.summary,
         confidence: plan.confidence,
@@ -1736,6 +2096,7 @@ export default workflow(
         slices: sliceOutcomes(plan, published, mapping, preflight.parent.children),
       },
       validation,
+      semanticAudit: semanticAudit ? { ...semanticAudit, attempts: auditAttempts } : null,
       publication: {
         mode,
         complete,
@@ -1747,6 +2108,8 @@ export default workflow(
         skippedLabels: [...skippedLabels],
         missingChildren: verification.missingChildren,
         missingBlocks: verification.missingBlocks,
+        recovered,
+        pending,
       },
       actionable: classified.actionable.map((slice) => ({ id: slice.id, title: slice.title, ...withNumber(slice.id) })),
       blocked: classified.blocked,

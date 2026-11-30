@@ -13,12 +13,15 @@ import {
   markerFor,
   parseMarker,
   planPublication,
+  publicationIntentId,
   publicationOutcome,
+  publicationRecoveryDecision,
   validateDecomposition,
+  type CoverageObligation,
   type ExistingChild,
   type ProposedPlan,
   type ProposedSlice,
-} from "../workflows/issue-decompose/decompose-core.ts";
+} from "../workflows/issue-decompose/decompose-core-v2.ts";
 
 const criteria = [
   { id: "C1", text: "The capability row says reale and the fake caption is gone." },
@@ -50,11 +53,49 @@ function slice(overrides: Partial<ProposedSlice> = {}): ProposedSlice {
   };
 }
 
+function obligationParts(text: string): string[] {
+  const parts = text
+    .split(/;|\band\b|\s+e\s/i)
+    .map((part) => part.trim())
+    .filter((part) => part.split(/\s+/).length >= 2);
+  return parts.length >= 2 ? parts : [text.trim()];
+}
+
+function obligationKind(text: string): CoverageObligation["kind"] {
+  if (/\b(no|not|never|without|niente|non|senza)\b/i.test(text)) return "negative";
+  if (/\b(proof|prove|evidence|verification|test|rubric|measure|signed|persistent)\b/i.test(text)) return "evidence";
+  return "positive";
+}
+
+function defaultCoverage(
+  slices: ProposedSlice[],
+  source: Array<{ id: string; text: string }> = criteria,
+): CoverageObligation[] {
+  const rows: CoverageObligation[] = [];
+  for (const criterion of source) {
+    for (const target of slices.filter((candidate) => candidate.requirementsCovered.includes(criterion.id))) {
+      for (const [index, obligation] of obligationParts(criterion.text).entries()) {
+        rows.push({
+          criterionId: criterion.id,
+          obligationId: `${criterion.id}.${target.id}.${index + 1}`,
+          obligation,
+          kind: obligationKind(obligation),
+          status: "assigned",
+          sliceId: target.id,
+          acceptanceCriterion: target.acceptanceCriteria[0] ?? "",
+          evidence: [],
+        });
+      }
+    }
+  }
+  return rows;
+}
+
 function plan(overrides: Partial<ProposedPlan> = {}): ProposedPlan {
-  return {
-    summary: "Two vertical slices.",
-    criteria,
-    slices: [
+  const sourceCriteria = overrides.criteria ?? criteria;
+  const slices =
+    overrides.slices ??
+    [
       slice({ id: "slice-a", title: "First flow", requirementsCovered: ["C1"] }),
       slice({
         id: "slice-b",
@@ -62,7 +103,30 @@ function plan(overrides: Partial<ProposedPlan> = {}): ProposedPlan {
         requirementsCovered: ["C2", "C3"],
         dependencies: ["slice-a"],
       }),
-    ],
+    ];
+  const unresolved = overrides.unresolvedRequirements ?? [];
+  const coverage = overrides.coverage ?? [
+    ...defaultCoverage(slices, sourceCriteria),
+    ...unresolved.flatMap((entry) => {
+      const criterion = sourceCriteria.find((candidate) => candidate.id === entry.criterionId);
+      if (!criterion) return [];
+      return obligationParts(criterion.text).map((obligation, index) => ({
+        criterionId: criterion.id,
+        obligationId: `${criterion.id}.unresolved.${index + 1}`,
+        obligation,
+        kind: obligationKind(obligation),
+        status: "unresolved" as const,
+        sliceId: null,
+        acceptanceCriterion: "",
+        evidence: [],
+      }));
+    }),
+  ];
+  return {
+    summary: "Two vertical slices.",
+    criteria: sourceCriteria,
+    coverage,
+    slices,
     unresolvedRequirements: [],
     confidence: "high",
     notes: "",
@@ -93,8 +157,8 @@ test("every original criterion must be covered or explicitly unresolved", () => 
   });
   const report = validate(candidate);
   assert.equal(report.ok, false);
-  assert.ok(report.errors.some((error) => /Criterion C2 is neither covered/.test(error)));
-  assert.ok(report.errors.some((error) => /Criterion C3 is neither covered/.test(error)));
+  assert.ok(report.errors.some((error) => /Criterion C2 is neither assigned/.test(error)));
+  assert.ok(report.errors.some((error) => /Criterion C3 is neither assigned/.test(error)));
   assert.deepEqual(report.uncovered.sort(), ["C2", "C3"]);
 
   const resolved = plan({
@@ -111,9 +175,8 @@ test("every original criterion must be covered or explicitly unresolved", () => 
 });
 
 test("coverage is keyed by authoritative ids, not the plan's restatement", () => {
-  // The plan may echo or reword criteria; only coverage ids are authoritative.
+  // The plan may omit or reword the criteria echo; only coverage ids are authoritative.
   const reworded = plan({
-    criteria: [{ id: "C1", text: "A proof" }],
     slices: [
       slice({ id: "slice-a", title: "First flow", requirementsCovered: ["C1"] }),
       slice({ id: "slice-b", title: "Second flow", requirementsCovered: ["C2", "C3"] }),
@@ -127,7 +190,7 @@ test("coverage is keyed by authoritative ids, not the plan's restatement", () =>
       slice({ id: "slice-b", title: "Second flow", requirementsCovered: ["C2"] }),
     ],
   });
-  assert.ok(validate(dropped).errors.some((error) => /Criterion C3 is neither covered/.test(error)));
+  assert.ok(validate(dropped).errors.some((error) => /Criterion C3 is neither assigned/.test(error)));
 });
 
 test("agent-derived criteria become the coverage key when extraction is insufficient", () => {
@@ -602,6 +665,8 @@ test("the issue body keeps the marker, parent, criteria and blockers", () => {
       externalBlockers: ["#28 TIA"],
     }),
     criteria,
+    coverage: defaultCoverage([slice({ id: "slice-a", title: "First flow", requirementsCovered: ["C1", "C2"] })], criteria),
+    intentId: "i-test",
     dependencies: [{ id: "slice-b", number: 501 }],
     existingBlockers: [28],
   });
@@ -650,4 +715,168 @@ test("the parent lease uses the shared issue key and expires into manual release
     ).decision,
     "expired-manual",
   );
+});
+
+// ---------------------------------------------------------------------------
+// Semantic coverage audit.
+// ---------------------------------------------------------------------------
+
+test("coverage obligations must be verbatim parts of the original requirement", () => {
+  const candidate = plan();
+  candidate.coverage[0] = {
+    ...candidate.coverage[0],
+    obligation: "The capability row is real",
+  };
+  const report = validate(candidate);
+  assert.equal(report.ok, false);
+  assert.ok(report.errors.some((error) => /is not a verbatim part of C1/.test(error)));
+});
+
+test("compound criteria require separate constituent obligations", () => {
+  const candidate = plan();
+  candidate.coverage = candidate.coverage.filter(
+    (row) => !(row.criterionId === "C1" && row.obligationId !== candidate.coverage.find((item) => item.criterionId === "C1")?.obligationId),
+  );
+  const report = validate(candidate);
+  assert.ok(report.errors.some((error) => /C1 is compound; split it into at least two/.test(error)));
+});
+
+test("negative, security, privacy and proof cues need the matching obligation kind", () => {
+  const candidate = plan();
+  for (const row of candidate.coverage) {
+    if (row.criterionId === "C2") row.kind = "positive";
+  }
+  const report = validate(candidate);
+  assert.ok(report.errors.some((error) => /C2 requires proof or measurement/.test(error)));
+
+  const negative = plan();
+  for (const row of negative.coverage) {
+    if (row.criterionId === "C3") row.kind = "positive";
+  }
+  assert.ok(validate(negative).errors.some((error) => /C3 contains a negative obligation/.test(error)));
+
+  const securityCriteria = [{ id: "C1", text: "The consent gate must authorize every write." }, { id: "C2", text: "A test proves it." }];
+  const security = plan({
+    criteria: securityCriteria,
+    slices: [
+      slice({ id: "slice-a", title: "Gate", requirementsCovered: ["C1"] }),
+      slice({ id: "slice-b", title: "Proof", requirementsCovered: ["C2"] }),
+    ],
+  });
+  for (const row of security.coverage) if (row.criterionId === "C1") row.kind = "positive";
+  assert.ok(
+    validate(security, { criteria: securityCriteria }).errors.some((error) =>
+      /C1 contains a security\/authorization obligation/.test(error),
+    ),
+  );
+});
+
+test("assigned obligations need a concrete acceptance criterion in the slice", () => {
+  const candidate = plan();
+  candidate.coverage[0] = { ...candidate.coverage[0], acceptanceCriterion: "Covers C1" };
+  const report = validate(candidate);
+  assert.ok(report.errors.some((error) => /not in slice|placeholder acceptance criterion/.test(error)));
+
+  const other = plan();
+  other.coverage[0] = { ...other.coverage[0], acceptanceCriterion: "A criterion that does not exist" };
+  assert.ok(validate(other).errors.some((error) => /not in slice/.test(error)));
+});
+
+test("already-verified obligations need evidence and are not ticketed again", () => {
+  const coverage = [
+    ...defaultCoverage(
+      [
+        slice({ id: "slice-a", title: "First flow", requirementsCovered: ["C1"] }),
+        slice({ id: "slice-b", title: "Third flow", requirementsCovered: ["C3"] }),
+      ],
+      criteria,
+    ).filter((row) => row.criterionId !== "C2"),
+    {
+      criterionId: "C2",
+      obligationId: "C2.verified",
+      obligation: "A CI-runnable proof shows persisted state across contexts.",
+      kind: "evidence" as const,
+      status: "already-verified" as const,
+      sliceId: null,
+      acceptanceCriterion: "",
+      evidence: ["tests/e2e/persistence.test.ts"],
+    },
+  ];
+  const accepted = plan({
+    slices: [
+      slice({ id: "slice-a", title: "First flow", requirementsCovered: ["C1"] }),
+      slice({ id: "slice-b", title: "Third flow", requirementsCovered: ["C3"] }),
+    ],
+    coverage,
+  });
+  assert.equal(validate(accepted).ok, true);
+
+  const withoutEvidence = plan({ coverage: coverage.map((row) => (row.criterionId === "C2" ? { ...row, evidence: [] } : row)) });
+  assert.ok(validate(withoutEvidence).errors.some((error) => /already verified without concrete evidence/.test(error)));
+});
+
+test("an unresolved obligation needs an explicit unresolved requirement", () => {
+  const candidate = plan();
+  candidate.coverage = candidate.coverage.map((row) =>
+    row.criterionId === "C1"
+      ? { ...row, status: "unresolved" as const, sliceId: null, evidence: [] }
+      : row,
+  );
+  const report = validate(candidate);
+  assert.ok(report.errors.some((error) => /is unresolved but C1 has no unresolvedRequirements/.test(error)));
+});
+
+test("a slice cannot claim a criterion without a mapped obligation", () => {
+  const candidate = plan();
+  candidate.coverage = candidate.coverage.filter(
+    (row) => !(row.sliceId === "slice-b" && row.criterionId === "C3"),
+  );
+  const report = validate(candidate);
+  assert.ok(report.errors.some((error) => /Slice "slice-b" lists C3 without a mapped semantic obligation/.test(error)));
+});
+
+// ---------------------------------------------------------------------------
+// Publication identity and recovery.
+// ---------------------------------------------------------------------------
+
+test("publication intents are stable across runs and change with the slice identity", () => {
+  const first = publicationIntentId("Owner/Repo", 143, "slice-a", "First flow");
+  assert.equal(publicationIntentId("owner/repo", 143, "slice-a", "First flow"), first);
+  assert.notEqual(publicationIntentId("owner/repo", 143, "slice-b", "First flow"), first);
+  assert.notEqual(publicationIntentId("owner/repo", 143, "slice-a", "Second flow"), first);
+
+  const withIntent = markerFor(143, "slice-a", first);
+  assert.deepEqual(parseMarker(withIntent), { parent: 143, sliceId: "slice-a", intentId: first });
+  assert.deepEqual(parseMarker(markerFor(143, "slice-a")), {
+    parent: 143,
+    sliceId: "slice-a",
+    intentId: null,
+  });
+});
+
+test("recovery decisions stop when a previous create may have succeeded", () => {
+  const decision = (input: Partial<Parameters<typeof publicationRecoveryDecision>[0]>) =>
+    publicationRecoveryDecision({ phase: null, remoteFound: false, nativeChildFound: false, ambiguous: false, ...input });
+  assert.equal(decision({}), "create");
+  assert.equal(decision({ phase: "intent", remoteFound: true }), "adopt-remote");
+  assert.equal(decision({ phase: "intent", remoteFound: false }), "stop");
+  assert.equal(decision({ phase: "unresolved", nativeChildFound: true }), "adopt-remote");
+  assert.equal(decision({ phase: "created" }), "use-persisted");
+  assert.equal(decision({ ambiguous: true, remoteFound: true }), "stop");
+});
+
+test("publication reuses a native child identified by an intent marker", () => {
+  const candidate = plan();
+  const existing = [
+    child({ number: 801, title: "First flow", marker: markerFor(100, "slice-a", "iabc") }),
+  ];
+  const planned = planPublication({
+    parent: 100,
+    plan: candidate,
+    order: ["slice-a", "slice-b"],
+    existingChildren: existing,
+    capabilities: { subIssues: true, blockedBy: true },
+  });
+  assert.ok(planned.operations.some((operation: any) => operation.kind === "reuse" && operation.number === 801));
+  assert.equal(planned.creates, 1);
 });

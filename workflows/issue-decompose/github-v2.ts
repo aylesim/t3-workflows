@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 
-import type { ExistingChild } from "./decompose-core.ts";
+import { normalizeTitle, parseMarker } from "./decompose-core-v2.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -50,6 +50,8 @@ function parseJson<T>(text: string): T | undefined {
     return undefined;
   }
 }
+
+export { gh as ghRun, parseJson };
 
 export async function readRepoLabels(repository: string): Promise<string[]> {
   const result = await gh(["label", "list", "--repo", repository, "--limit", "200", "--json", "name"]);
@@ -229,31 +231,112 @@ export async function verifyRelationships(input: {
   return { ok: missingChildren.length === 0 && missingBlocks.length === 0, children, missingChildren, blockedBy, missingBlocks };
 }
 
-export async function findMarkerChild(input: {
+export interface IntentCandidate {
+  number: number;
+  url: string;
+  nodeId: string;
+  title: string;
+  state: string;
+  parentNumber: number | null;
+  body: string;
+}
+
+export interface IntentSearch {
+  ok: boolean;
+  found: IntentCandidate | null;
+  ambiguous: boolean;
+  searched: number;
+  error?: string;
+}
+
+interface IssuePage {
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+  nodes: Array<{
+    id: string;
+    number: number;
+    title: string;
+    url: string;
+    state: string;
+    body: string;
+    parent: { number: number } | null;
+  }>;
+}
+
+/**
+ * Repository-scoped recovery: enumerates the most recently created issues
+ * (open and closed) instead of relying on the code-search index, which returned
+ * 404 for this token on a private repository. The search stops at `maxPages`.
+ *
+ * It never decides that a missing issue is safe to recreate; the caller treats
+ * `found: null` after an attempted create as ambiguous and stops.
+ */
+export async function findIssueByIntent(input: {
   repository: string;
   parent: number;
   sliceId: string;
-  markerPattern: string;
-}): Promise<ExistingChild | null> {
-  // Search tokenisation drops the HTML-comment punctuation; search the stable
-  // prefix and verify the exact marker in each returned body.
-  const query = `repo:${input.repository} t3-issue-decompose in:body`;
-  const result = await gh(["api", "search/issues", "-f", `q=${query}`, "-f", "per_page=20"]);
-  if (!result.ok) return null;
-  const rows = parseJson<any>(result.stdout)?.items ?? [];
-  for (const row of rows) {
-    const body = await gh(["issue", "view", String(row.number), "--repo", input.repository, "--json", "body"]);
-    const text = parseJson<any>(body.stdout)?.body ?? "";
-    if (text.includes(`slice=${input.sliceId}`)) {
-      return {
-        number: Number(row.number),
-        title: String(row.title ?? ""),
-        state: String(row.state ?? "UNKNOWN"),
-        url: String(row.html_url ?? ""),
-        labels: Array.isArray(row.labels) ? row.labels.map((label: any) => String(label?.name ?? label)) : [],
-        marker: input.markerPattern,
-      };
+  intentId: string;
+  title: string;
+  maxPages?: number;
+}): Promise<IntentSearch> {
+  const [owner, name] = input.repository.split("/");
+  if (!owner || !name) return { ok: false, found: null, ambiguous: false, searched: 0, error: "invalid repository" };
+  const maxPages = input.maxPages ?? 5;
+  let cursor: string | null = null;
+  let searched = 0;
+  let matches: IntentCandidate[] = [];
+  for (let page = 0; page < maxPages; page += 1) {
+    const issues = cursor
+      ? `issues(states:[OPEN,CLOSED], first:100, after:"${cursor}", orderBy:{field:CREATED_AT, direction:DESC})`
+      : "issues(states:[OPEN,CLOSED], first:100, orderBy:{field:CREATED_AT, direction:DESC})";
+    const query = `query($owner:String!,$name:String!){repository(owner:$owner,name:$name){${issues}{pageInfo{hasNextPage endCursor} nodes{id number title url state body parent{number}}}}}`;
+    const result = await gh([
+      "api",
+      "graphql",
+      "-f",
+      `query=${query}`,
+      "-f",
+      `owner=${owner}`,
+      "-f",
+      `name=${name}`,
+    ]);
+    if (!result.ok) {
+      return { ok: false, found: null, ambiguous: false, searched, error: result.stderr || result.stdout };
     }
+    const pageData = parseJson<any>(result.stdout)?.data?.repository?.issues as IssuePage | undefined;
+    if (!pageData) {
+      return { ok: false, found: null, ambiguous: false, searched, error: "repository issues were not readable" };
+    }
+    searched += pageData.nodes.length;
+    for (const node of pageData.nodes) {
+      const marker = parseMarker(node.body ?? "");
+      if (!marker || marker.parent !== input.parent || marker.sliceId !== input.sliceId) continue;
+      if (marker.intentId !== null && marker.intentId !== input.intentId) continue;
+      if (marker.intentId === null && normalizeTitle(node.title) !== normalizeTitle(input.title)) continue;
+      if (node.parent && Number(node.parent.number) !== input.parent) continue;
+      matches = [
+        ...matches,
+        {
+          number: Number(node.number),
+          url: String(node.url),
+          nodeId: String(node.id),
+          title: String(node.title),
+          state: String(node.state),
+          parentNumber: node.parent ? Number(node.parent.number) : null,
+          body: String(node.body ?? ""),
+        },
+      ];
+    }
+    if (!pageData.pageInfo.hasNextPage || !pageData.pageInfo.endCursor) break;
+    cursor = pageData.pageInfo.endCursor;
   }
-  return null;
+  if (matches.length > 1) {
+    return {
+      ok: true,
+      found: null,
+      ambiguous: true,
+      searched,
+      error: `multiple issues match intent ${input.intentId}: ${matches.map((match) => `#${match.number}`).join(", ")}`,
+    };
+  }
+  return { ok: true, found: matches[0] ?? null, ambiguous: false, searched };
 }
