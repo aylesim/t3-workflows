@@ -1,0 +1,31 @@
+{
+  "profiles": {
+    "primary": {
+      "instanceId": "opencode",
+      "model": "provider/your-primary-model",
+      "fallbacks": [
+        {
+          "instanceId": "opencode",
+          "model": "provider/your-primary-fallback"
+        }
+      ]
+    },
+    "strong": {
+      "instanceId": "opencode",
+      "model": "provider/your-strong-model",
+      "options": [
+        {
+          "id": "reasoningEffort",
+          "value": "medium"
+        }
+      ],
+      "fallbacks": [
+        {
+          "instanceId": "opencode",
+          "model": "provider/your-strong-fallback"
+        }
+      ]
+    }
+  },
+  "workflows": {}
+}

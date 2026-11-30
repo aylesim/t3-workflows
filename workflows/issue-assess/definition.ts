@@ -14,21 +14,18 @@ import {
   type Outcome,
 } from "./assess-v7.ts";
 import { gatherContext } from "./context-v7.ts";
+import {
+  configuredModelEntries,
+  modelEntrySchema,
+  modelSchema,
+  resolveWorkflowModels,
+} from "../models/config.ts";
+import { agentWithFallback } from "../models/agent.ts";
 
 const { workflow, step, agent, title, tags, subject, runs } = T3;
 
-const Model = Schema.Struct({
-  instanceId: Schema.String,
-  model: Schema.String,
-  options: Schema.optional(
-    Schema.Array(
-      Schema.Struct({
-        id: Schema.String,
-        value: Schema.Union([Schema.String, Schema.Number, Schema.Boolean]),
-      }),
-    ),
-  ),
-});
+const Model = modelSchema();
+const ModelEntry = modelEntrySchema();
 
 const LabelMapping = Schema.Struct({
   needsTriage: Schema.optional(Schema.Array(Schema.String)),
@@ -55,10 +52,12 @@ const Payload = Schema.Struct({
   repository: Schema.String,
   issue: Schema.Number,
   baseBranch: Schema.optional(Schema.String),
-  models: Schema.Struct({
-    assessment: Model,
-    stronger: Schema.optional(Model),
-  }),
+  models: Schema.optional(
+    Schema.Struct({
+      assessment: Schema.optional(Model),
+      stronger: Schema.optional(Model),
+    }),
+  ),
   labels: Schema.optional(LabelMapping),
   docs: Schema.optional(DocsConventions),
   maxLinkedIssues: Schema.optional(Schema.Number),
@@ -360,15 +359,7 @@ const ResultSchema = Schema.Struct({
       notes: Schema.String,
     }),
   ),
-  models: Schema.Array(
-    Schema.Struct({
-      role: Schema.String,
-      instanceId: Schema.String,
-      model: Schema.String,
-      used: Schema.Boolean,
-      available: Schema.Boolean,
-    }),
-  ),
+  models: Schema.Array(ModelEntry),
   limitations: Schema.Array(Schema.String),
   unresolvedQuestions: Schema.Array(Schema.String),
   staleness: Schema.Struct({
@@ -499,6 +490,16 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
     yield* tags(["issue-assess"]);
     yield* subject(`https://github.com/${payload.repository}/issues/${payload.issue}`);
 
+    const resolved = yield* step("models", {
+      returns: Schema.Struct({ assessment: Model, stronger: Model }),
+    }, Effect.try({
+      try: () => resolveWorkflowModels({
+        workflow: "issue-assess",
+        overrides: payload.models,
+      }),
+      catch: (error) => String(error),
+    }));
+
     const clock = yield* step("clock", { returns: Schema.Struct({ assessedAt: Schema.String }) }, Effect.sync(() => ({
       assessedAt: new Date().toISOString(),
     })));
@@ -578,24 +579,7 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
       return null;
     })();
 
-    const models = [
-      {
-        role: "assessment",
-        instanceId: payload.models.assessment.instanceId,
-        model: payload.models.assessment.model,
-        used: false,
-        available: true,
-      },
-      ...(payload.models.stronger
-        ? [{
-            role: "stronger",
-            instanceId: payload.models.stronger.instanceId,
-            model: payload.models.stronger.model,
-            used: false,
-            available: true,
-          }]
-        : []),
-    ];
+    const models: any[] = [];
     const limitations: string[] = [];
     let assessment: any = null;
     let dimensions: any = null;
@@ -607,36 +591,42 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
     let assessmentExhausted = false;
     if (!deterministic) {
       const assessStart = yield* step("assess-clock", { returns: Schema.Struct({ nowMs: Schema.Number }) }, Effect.sync(() => ({ nowMs: Date.now() })));
-      const scored = yield* agent.try("assess", {
-        project: payload.project,
-        model: payload.models.assessment,
-        interactionMode: "plan",
-        runtimeMode: payload.agent?.runtimeMode ?? "full-access",
-        timeout: `${explorationMinutes} minutes`,
-        title: `Assess issue #${payload.issue}`,
-        returns: AssessmentOutput,
-        brief: assessmentBrief({
-          repository: payload.repository,
-          issue: context.issue,
-          context,
-          acceptance: context.requirements.acceptanceCriteria,
-          docs: context.docs,
-          linked: context.linkedIssues,
-          pullRequests: context.pullRequests,
-          advisoryToolCalls,
-        }),
+      const scored = yield* agentWithFallback({
+        agent,
+        name: "assess",
+        role: "assessment",
+        model: resolved.assessment,
+        options: {
+          project: payload.project,
+          interactionMode: "plan",
+          runtimeMode: payload.agent?.runtimeMode ?? "full-access",
+          timeout: `${explorationMinutes} minutes`,
+          title: `Assess issue #${payload.issue}`,
+          returns: AssessmentOutput,
+          brief: assessmentBrief({
+            repository: payload.repository,
+            issue: context.issue,
+            context,
+            acceptance: context.requirements.acceptanceCriteria,
+            docs: context.docs,
+            linked: context.linkedIssues,
+            pullRequests: context.pullRequests,
+            advisoryToolCalls,
+          }),
+        },
       });
+      models.push(...scored.attempts);
       const assessEnd = yield* step("assess-end-clock", { returns: Schema.Struct({ nowMs: Schema.Number }) }, Effect.sync(() => ({ nowMs: Date.now() })));
       assessmentElapsedMs = Math.max(0, assessEnd.nowMs - assessStart.nowMs);
       if (scored.outcome === "failed") {
-        models[0] = { ...models[0], available: false };
         assessmentExhausted = /not done after|timed out|timeout/i.test(scored.reason);
-        limitations.push(`Assessment model unavailable: ${scored.reason}`);
+        limitations.push(
+          `Assessment model unavailable after ${scored.attempts.length} attempt(s): ${scored.reason}`,
+        );
         outcome = "assessment-inconclusive";
         rationale = "The assessment model could not run; no readiness conclusion is claimed.";
       } else {
         assessment = scored.value;
-        models[0] = { ...models[0], used: true };
         const originalCriteriaCount =
           context.requirements.status === "complete" ? context.requirements.acceptanceCriteria.length : 0;
         const completionOverall = effectiveCompletion(assessment, originalCriteriaCount);
@@ -664,36 +654,41 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
         }
 
         const needsStronger =
-          payload.models.stronger &&
           (assessment.confidence === "low" ||
             assessment.requirements.contradictions.length > 0 ||
             assessment.relevance.status === "unclear" ||
             assessment.granularity.size === "oversized");
-        if (needsStronger && payload.models.stronger) {
-          const stronger = yield* agent.try("stronger", {
-            project: payload.project,
-            model: payload.models.stronger,
-            interactionMode: "plan",
-            runtimeMode: payload.agent?.runtimeMode ?? "full-access",
-            timeout: `${explorationMinutes} minutes`,
-            title: `Stronger review issue #${payload.issue}`,
-            returns: AssessmentOutput,
-            brief: strongerBrief({
-              repository: payload.repository,
-              issue: context.issue,
-              acceptance: context.requirements.acceptanceCriteria,
-              docs: context.docs,
-              linked: context.linkedIssues,
-              pullRequests: context.pullRequests,
-              initial: assessment,
-            }),
+        if (needsStronger) {
+          const stronger = yield* agentWithFallback({
+            agent,
+            name: "stronger",
+            role: "stronger",
+            model: resolved.stronger,
+            options: {
+              project: payload.project,
+              interactionMode: "plan",
+              runtimeMode: payload.agent?.runtimeMode ?? "full-access",
+              timeout: `${explorationMinutes} minutes`,
+              title: `Stronger review issue #${payload.issue}`,
+              returns: AssessmentOutput,
+              brief: strongerBrief({
+                repository: payload.repository,
+                issue: context.issue,
+                acceptance: context.requirements.acceptanceCriteria,
+                docs: context.docs,
+                linked: context.linkedIssues,
+                pullRequests: context.pullRequests,
+                initial: assessment,
+              }),
+            },
           });
+          models.push(...stronger.attempts);
           if (stronger.outcome === "failed") {
-            models[1] = { ...models[1], available: false };
-            limitations.push(`Stronger model unavailable: ${stronger.reason}`);
+            limitations.push(
+              `Stronger model unavailable after ${stronger.attempts.length} attempt(s): ${stronger.reason}`,
+            );
             strongerReview = { used: true, available: false, outcome: null, notes: stronger.reason };
           } else {
-            models[1] = { ...models[1], used: true };
             strongerReview = {
               used: true,
               available: true,
@@ -709,6 +704,11 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
           }
         }
       }
+    }
+
+    if (models.length === 0) {
+      models.push(...configuredModelEntries("assessment", resolved.assessment));
+      models.push(...configuredModelEntries("stronger", resolved.stronger));
     }
 
     if (!dimensions) {

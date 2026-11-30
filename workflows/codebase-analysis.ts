@@ -1,8 +1,8 @@
 // codebase-analysis — a read-only, two-model investigation of a codebase.
 //
-//   explore  DeepSeek (OpenCode)  reads the repository and collects evidence
-//   analyze  GPT (Codex)          verifies that evidence and answers the question
-//   report   plain code           assembles the typed result
+//   explore  primary profile reads the repository and collects evidence
+//   analyze  strong profile  verifies that evidence and answers the question
+//   report   plain code      assembles the typed result
 //
 // Start a run:
 //   t3 workflow start codebase-analysis \
@@ -10,27 +10,21 @@
 //     --key "codebase-analysis/my-question"
 //
 // `project` is a registered T3 project id or the absolute folder of one.
-// Model selection is data, not workflow logic: override either model with
-// `models.explore` / `models.analyze` ({ instanceId, model, options? }).
+// Model selection is data, not workflow logic: `explore` uses the shared
+// primary profile, `analyze` uses the shared strong profile, and either can be
+// overridden per run with `models.explore` / `models.analyze`.
 //
 // Both agents run with interactionMode "plan" and are told to stay read-only.
 // Their results are structured, so the analyze step receives facts rather than
 // a transcript, and the final report is checked against a schema.
 
+import { modelEntrySchema, modelSchema, resolveWorkflowModels } from "./models/config.ts";
+import { agentWithFallback } from "./models/agent.ts";
+
 const { workflow, step, agent, title, tags } = T3;
 
-const Model = Schema.Struct({
-  instanceId: Schema.String,
-  model: Schema.String,
-  options: Schema.optional(
-    Schema.Array(
-      Schema.Struct({
-        id: Schema.String,
-        value: Schema.Union([Schema.String, Schema.Number, Schema.Boolean]),
-      }),
-    ),
-  ),
-});
+const Model = modelSchema();
+const ModelEntry = modelEntrySchema();
 
 const Payload = Schema.Struct({
   project: Schema.String,
@@ -88,20 +82,8 @@ const Report = Schema.Struct({
   question: Schema.String,
   exploration: Explore,
   assessment: Assessment,
+  models: Schema.Array(ModelEntry),
 });
-
-// Defaults for this machine. Override them per run through the payload.
-const DEFAULT_MODELS = {
-  explore: {
-    instanceId: "opencode",
-    model: "opencode-go/deepseek-v4.1-flash",
-  },
-  analyze: {
-    instanceId: "codex",
-    model: "gpt-6.1-sol",
-    options: [{ id: "reasoningEffort", value: "high" }],
-  },
-};
 
 const READ_ONLY =
   "Work in read-only mode. Do not create, edit, move or delete any file, and do not run commands that change the repository. Search and read only.";
@@ -117,66 +99,92 @@ export default workflow(
     yield* title(`Analyze: ${payload.question}`);
     yield* tags(["codebase-analysis"]);
 
-    const exploration = yield* agent("explore", {
-      project: payload.project,
-      model: payload.models?.explore ?? DEFAULT_MODELS.explore,
-      interactionMode: "plan",
-      timeout: "20 minutes",
-      title: `Explore: ${payload.question}`,
-      brief: [
-        "You are the EXPLORE step of a read-only codebase analysis workflow.",
-        "",
-        `Project: ${payload.project}`,
-        `Question: ${payload.question}`,
-        "",
-        READ_ONLY,
-        "",
-        "Your job:",
-        "1. Locate the code that matters for the question: entry points, core modules, tests, configuration.",
-        "2. Read enough of it to explain how it actually works, not how it is named.",
-        "3. Collect concrete evidence for every important claim: path, line range, short quote.",
-        "4. Record what you could not determine and anything that looked contradictory.",
-        "",
-        "Return the structured result:",
-        "- summary: a precise paragraph answering what the code does today.",
-        "- files: the relevant files and why each one matters.",
-        "- evidence: claim + path + line range + short quote.",
-        "- uncertainties: open points the analyst must check.",
-        "",
-        "Prefer a handful of well-evidenced facts over a broad survey.",
-      ].join("\n"),
-      returns: Explore,
-    });
+    const models = yield* step("models", {
+      returns: Schema.Struct({ explore: Model, analyze: Model }),
+    }, Effect.try({
+      try: () => resolveWorkflowModels({
+        workflow: "codebase-analysis",
+        overrides: payload.models,
+      }),
+      catch: (error) => String(error),
+    }));
 
-    const assessment = yield* agent("analyze", {
-      project: payload.project,
-      model: payload.models?.analyze ?? DEFAULT_MODELS.analyze,
-      interactionMode: "plan",
-      timeout: "20 minutes",
-      title: `Analyze: ${payload.question}`,
-      brief: [
-        "You are the ANALYZE step of a read-only codebase analysis workflow.",
-        "Another agent explored the repository first. Treat its findings as hypotheses, not truth.",
-        "",
-        `Project: ${payload.project}`,
-        `Question: ${payload.question}`,
-        "",
-        READ_ONLY,
-        "",
-        "Exploration findings (JSON):",
-        JSON.stringify(exploration.value, null, 2),
-        "",
-        "Your job:",
-        "1. Verify the claims that matter by reading the same code yourself; inspect other files when it helps.",
-        "2. Mark each material claim confirmed, contradicted or unverified, with a short note.",
-        "3. Answer the question directly, with reasoning grounded in the code.",
-        "4. List concrete risks and recommendations for a maintainer.",
-        "5. List files you inspected that the explore step missed.",
-        "",
-        "Return the structured result. Do not invent line numbers or behaviour you did not read.",
-      ].join("\n"),
-      returns: Assessment,
+    const exploration = yield* agentWithFallback({
+      agent,
+      name: "explore",
+      role: "explore",
+      model: models.explore,
+      options: {
+        project: payload.project,
+        interactionMode: "plan",
+        timeout: "20 minutes",
+        title: `Explore: ${payload.question}`,
+        brief: [
+          "You are the EXPLORE step of a read-only codebase analysis workflow.",
+          "",
+          `Project: ${payload.project}`,
+          `Question: ${payload.question}`,
+          "",
+          READ_ONLY,
+          "",
+          "Your job:",
+          "1. Locate the code that matters for the question: entry points, core modules, tests, configuration.",
+          "2. Read enough of it to explain how it actually works, not how it is named.",
+          "3. Collect concrete evidence for every important claim: path, line range, short quote.",
+          "4. Record what you could not determine and anything that looked contradictory.",
+          "",
+          "Return the structured result:",
+          "- summary: a precise paragraph answering what the code does today.",
+          "- files: the relevant files and why each one matters.",
+          "- evidence: claim + path + line range + short quote.",
+          "- uncertainties: open points the analyst must check.",
+          "",
+          "Prefer a handful of well-evidenced facts over a broad survey.",
+        ].join("\n"),
+        returns: Explore,
+      },
     });
+    if (exploration.outcome === "failed") {
+      throw new Error(`explore failed after fallbacks: ${exploration.reason}`);
+    }
+
+    const assessment = yield* agentWithFallback({
+      agent,
+      name: "analyze",
+      role: "analyze",
+      model: models.analyze,
+      options: {
+        project: payload.project,
+        interactionMode: "plan",
+        timeout: "20 minutes",
+        title: `Analyze: ${payload.question}`,
+        brief: [
+          "You are the ANALYZE step of a read-only codebase analysis workflow.",
+          "Another agent explored the repository first. Treat its findings as hypotheses, not truth.",
+          "",
+          `Project: ${payload.project}`,
+          `Question: ${payload.question}`,
+          "",
+          READ_ONLY,
+          "",
+          "Exploration findings (JSON):",
+          JSON.stringify(exploration.value, null, 2),
+          "",
+          "Your job:",
+          "1. Verify the claims that matter by reading the same code yourself; inspect other files when it helps.",
+          "2. Mark each material claim confirmed, contradicted or unverified, with a short note.",
+          "3. Answer the question directly, with reasoning grounded in the code.",
+          "4. List concrete risks and recommendations for a maintainer.",
+          "5. List files you inspected that the explore step missed.",
+          "",
+          "Return the structured result. Do not invent line numbers or behaviour you did not read.",
+        ].join("\n"),
+        returns: Assessment,
+      },
+    });
+    if (assessment.outcome === "failed") {
+      throw new Error(`analyze failed after fallbacks: ${assessment.reason}`);
+    }
 
     return yield* step(
       "report",
@@ -186,6 +194,7 @@ export default workflow(
         question: payload.question,
         exploration: exploration.value,
         assessment: assessment.value,
+        models: [...exploration.attempts, ...assessment.attempts],
       }),
     );
   }),

@@ -76,7 +76,7 @@ const result = yield* agent("explore", {
   its original model, workspace and modes, so those options are refused.
 - `model` is `{ instanceId, model, options? }`. `instanceId` is a provider instance id such as
   `opencode` or `codex`; `model` is the provider's model slug (for OpenCode this is the familiar
-  `provider/model` slug, for example `opencode-go/deepseek-v4.1-flash`). Options are
+  `provider/model` slug, for example `commandcode/deepseek/deepseek-v4.1-flash`). Options are
   `[{ id, value }]`, for example Codex `reasoningEffort`.
 - If `model` is omitted, the project's default is used. Model selection is not validated until the
   thread starts.
@@ -206,6 +206,43 @@ installed `app.asar`, in addition to the official authoring skill:
   `addBlockedBy`, `subIssues`, `blockedBy` and `blocking`. The context for #143 already had a closed
   sub-issue and six blocked-by edges, so the mutations were verified against a real hierarchy shape.
 
+### Verified while centralizing model configuration (2026-11-30)
+
+- `opencode models` is the authoritative list of model ids for the installed OpenCode. Command Code
+  models are exposed as `commandcode/<catalog-id>` (for example
+  `commandcode/deepseek/deepseek-v4.1-flash`); an OpenAI model is `openai/gpt-6.2-sol` and still uses
+  the `opencode` T3 runtime instance.
+- A workflow can import a plain TypeScript helper that only uses Node built-ins. Keeping the model
+  resolver free of `Schema`, `Effect` and `T3` lets the same code be unit-tested with `node --test`
+  without a T3 runtime.
+- Resolve models inside one named `step` and use its result for every agent call in that run. The
+  step result is journaled, so replay preserves the resolved models even if the personal config file
+  changes. A payload override passed to a child `invoke` is an explicit invocation override and wins
+  over the child's own workflow-specific configuration.
+- Adding a `models` step to an existing version is safe only when that version has no unfinished
+  run. A paused run created before the step would resolve the config on resume. Check
+  `t3 workflow list --status running`, `--status paused` and `--status waiting` first; completed and
+  cancelled runs cannot resume.
+- The personal config is outside the repository (`~/.config/t3-workflows/models.json`). The loader
+  watches only `~/.t3/workflows`; a live probe placed in the main checkout can import a helper from a
+  feature worktree by absolute path, which validates the resolver without copying definitions.
+- The live probe completed on `opencode` with `commandcode/deepseek/deepseek-v4.1-flash`; an explicit
+  payload override selected `commandcode/deepseek/deepseek-v4.1-flash-fast`.
+- `agent.try` returns `outcome: "done"` on success and `"failed"` on failure. For an invalid model
+  id, its reason is generic (`the agent's turn was cut short: failed`); the detailed
+  `Model unavailable: <id>` is only on the thread record. Treating a cut-short turn as a bounded
+  availability failure is therefore the practical recovery signal; output-schema failures
+  (`result did not fit`, `did not return a result`) and timeouts (`turn was stopped`) are not
+  classified as availability failures.
+- Each fallback attempt needs its own primitive name (`<name>-fallback-<n>`); reusing the primary
+  name would replay the primary's journal entry instead of starting a new turn.
+- A mutating correction can be retried only after checking the worktree. `attemptDiff` after the
+  failure distinguishes a clean session from one that left changes or moved HEAD; the latter blocks
+  with `fallback-blocked` rather than retrying blindly.
+- Live fallback probe `f4d5a85b855ecd6a3daaf29fe2e49c46` tried an invalid primary, then
+  `commandcode/deepseek/deepseek-v4.1-flash`, and completed. The identical-fallback probe
+  `59a12b6545370a8080717640ac6fc626` made exactly two attempts and stopped.
+
 ## Repository-specific decisions
 
 - `~/.t3/workflows` is a **directory symlink** to `workflows/`. T3 watches that path, so edits and
@@ -232,8 +269,11 @@ installed `app.asar`, in addition to the official authoring skill:
   a throwaway definition also works.
 - `T3CODE_WORKFLOWS` is not used for the desktop app. A Finder-launched app does not inherit shell
   environment, and the variable replaces the default folder rather than extending it.
-- Model defaults are plain data at the top of each workflow and can be overridden per run through
-  the payload. No workflow logic branches on a provider.
+- Model selection is centralized in `workflows/models/config.ts`. Each workflow resolves its roles in a
+  journaled `models` step from `~/.config/t3-workflows/models.json`; a per-run payload override wins,
+  then a workflow-specific entry, then the shared `primary` or `strong` profile. No workflow logic
+  branches on a provider. Configured fallbacks are finite and are attempted only for provider
+  availability failures.
 - Read-only workflows use `interactionMode: "plan"` plus an explicit brief. Plan mode is an
   interaction contract, not a sandbox; do not run untrusted workflows with write-capable modes.
 

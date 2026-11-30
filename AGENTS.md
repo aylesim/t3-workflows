@@ -6,7 +6,7 @@ workflow, and check the installed T3 build when the API is unclear.
 ## Rules
 
 - Workflows are programs, not prompt templates. Keep the procedure in code and the model policy in
-  data.
+  the shared `primary`/`strong` profiles.
 - One file per workflow under `workflows/`. Reuse T3 primitives; do not add an orchestration layer.
 - Never import from `effect`. `T3`, `Effect`, `Schema`, `Option`, `Duration` and `Schedule` are
   globals; take every `T3` name the file uses.
@@ -16,7 +16,10 @@ workflow, and check the installed T3 build when the API is unclear.
 - Primitive names are journal keys. They must be unique within a run; loops need distinct names.
 - Bump `version` when changing a body that has unfinished runs, and keep the old version until those
   runs end.
-- Accept the target project as payload, never hardcode a repository or folder.
+- Accept the target project as payload, never hardcode a repository or folder. Model ids belong in
+  `~/.config/t3-workflows/models.json`, never in a workflow body. Resolve models through
+  `workflows/models/config.ts` and start fresh agent sessions through `workflows/models/agent.ts` so
+  configured fallbacks and attempt recording apply.
 - Analysis workflows are read-only: `interactionMode: "plan"`, an explicit read-only brief, and no
   write steps.
 - Add a workflow only for a concrete need. Do not pre-build the future workflows listed in the

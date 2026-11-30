@@ -41,6 +41,7 @@ No custom orchestration engine. No external memory service. No prompt-only autom
       </ul>
     </li>
     <li><a href="#architecture">Architecture</a></li>
+    <li><a href="#model-configuration">Model configuration</a></li>
     <li><a href="#repository-layout">Repository layout</a></li>
     <li><a href="#getting-started">Getting started</a>
       <ul>
@@ -88,16 +89,17 @@ The result is automation that can be inspected, tested and replayed like softwar
 
 | Workflow | Purpose | Models | Writes |
 | --- | --- | --- | --- |
-| [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation that passes structured evidence from one model to another. | DeepSeek → GPT | No |
-| [`issue-assess`](workflows/issue-assess-v8.ts) | Read-only assessment of issue readiness, relevance, dependencies, granularity and criterion-level completion. | DeepSeek, optional GPT | No |
-| [`issue-decompose`](workflows/issue-decompose.ts) | Turn an oversized issue into validated, native GitHub sub-issues with dependency edges. | DeepSeek, optional GPT | GitHub issues |
-| [`pr-prepare`](workflows/pr-delivery.ts) | Bring a PR to a verified, merge-ready state. Never merges. | DeepSeek, optional GPT | Worktree only |
+| [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation that passes structured evidence from one model to another. | primary → strong | No |
+| [`issue-assess`](workflows/issue-assess-v8.ts) | Read-only assessment of issue readiness, relevance, dependencies, granularity and criterion-level completion. | primary + strong | No |
+| [`issue-decompose`](workflows/issue-decompose.ts) | Turn an oversized issue into validated, native GitHub sub-issues with dependency edges. | primary + strong | GitHub issues |
+| [`pr-prepare`](workflows/pr-delivery.ts) | Bring a PR to a verified, merge-ready state. Never merges. | primary + strong | Worktree only |
 | [`pr-merge`](workflows/pr-delivery.ts) | Deterministically merge a ready PR and verify the integrated commit. No model. | None | GitHub |
-| [`pr-delivery`](workflows/pr-delivery.ts) | Thin composition: `pr-prepare` then `pr-merge`. | DeepSeek, optional GPT | Via children |
+| [`pr-delivery`](workflows/pr-delivery.ts) | Thin composition: `pr-prepare` then `pr-merge`. | primary + strong | Via children |
 
 All workflows accept the target project as payload. Repository and branch come from the input;
-model ids are configuration data, not branching logic. Starting `pr-merge` or `pr-delivery` is the
-authorization to merge; there is no separate merge flag.
+model profiles come from one shared configuration file, and per-run overrides stay data, not
+branching logic. Starting `pr-merge` or `pr-delivery` is the authorization to merge; there is no
+separate merge flag.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -113,9 +115,9 @@ blockers or regressions. Graphite cards represent deterministic workflow steps.
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
 flowchart TD
-  A([Project + question]) --> B[Explore repository<br/><b>DeepSeek</b>]
+  A([Project + question]) --> B[Explore repository<br/><b>primary</b>]
   B --> C[Evidence bundle]
-  C --> D[Verify findings<br/><b>GPT</b>]
+  C --> D[Verify findings<br/><b>strong</b>]
   D --> E[Assessment]
   E --> F[Assemble report]
   F --> G([Typed answer])
@@ -141,8 +143,8 @@ flowchart TD
   C --> G[Gather bounded context]
   G --> L[Route labels]
   L -->|wayfinder / wontfix / needs-*| D[Deterministic outcome]
-  L -->|ready| A[DeepSeek assessment]
-  A -->|low confidence| B[Optional GPT review]
+  L -->|ready| A[primary assessment]
+  A -->|low confidence| B[strong review]
   A --> O[Typed result]
   B --> O
   D --> O
@@ -160,10 +162,10 @@ flowchart TD
   K -->|no| A[Invoke issue-assess]
   K -->|yes| G[Guard: Wayfinder / rejects / completed]
   A --> G
-  G --> D[DeepSeek vertical slices<br/>+ to-tickets method]
+  G --> D[primary vertical slices<br/>+ to-tickets method]
   D --> V{Deterministic validation}
   V -->|errors| R[One bounded revision] --> V
-  V -->|ok| P[Optional GPT review]
+  V -->|ok| P[strong review]
   P --> L[Lease + parent revalidation]
   L --> I[Create / reuse sub-issues<br/>native parent + blocked-by]
   I --> X[Verify relationships]
@@ -203,7 +205,7 @@ flowchart TD
 | --- | --- |
 | **Initialize** | Acquire the PR lease, read the PR, prepare the worktree, load memory and resolve skills. |
 | **Inspect CI** | Read the exact head from GitHub check runs and commit statuses, wait for pending results, retry infrastructure failures through the provider adapter. |
-| **Correct** | Classify progress, optionally diagnose, run a fresh DeepSeek session, diff and push. |
+| **Correct** | Classify progress, optionally diagnose, run a fresh primary session, diff and push. |
 | **Merge gate** | Revalidate checks, reviews, mergeability, documentation and closing references. |
 | **Finalize** | Confirm the merge, verify the merge commit, reconcile issues and clean up safely. |
 
@@ -220,8 +222,8 @@ flowchart TD
   C --> B{Correction budget left?}
   B -->|no| X([Return budget exhausted])
   B -->|yes| Q{Two corrections<br/>without progress?}
-  Q -->|yes| G[Ask GPT for independent diagnosis]
-  G --> D[Fresh DeepSeek correction session]
+  Q -->|yes| G[Ask strong profile for independent diagnosis]
+  G --> D[Fresh primary correction session]
   Q -->|no| D
   D --> A[Inspect actual worktree diff]
   A -->|no meaningful change| N[Record unsuccessful attempt] --> L
@@ -298,8 +300,8 @@ flowchart TD
   F -->|previously passing check fails| G[Regression]
   F -->|evidence is incomplete<br/>or incomparable| I[Inconclusive]
   P --> P1[Reset stagnation count]
-  N --> N1[Increase count<br/>GPT diagnosis at two]
-  G --> G1[Reset count<br/>GPT only if policy allows]
+  N --> N1[Increase count<br/>strong diagnosis at two]
+  G --> G1[Reset count<br/>strong only if policy allows]
   I --> I1[Do not change count<br/>use execution budget]
   X --> X1[Retry CI<br/>no correction attempt]
   classDef resolved fill:#102018,stroke:#22c55e,color:#86efac,stroke-width:1.5px
@@ -326,7 +328,7 @@ infrastructure retries and provider-availability failures do not increment the s
 | **T3 Workflow Engine** | Executes the body, journals every named primitive, replays after a wake or restart, pauses failed runs. |
 | **Deterministic steps** | Git, GitHub checks/statuses, filesystem inspection, report assembly, merge gating, cleanup. No model involved. |
 | **Agent steps** | Ordinary T3 threads with a self-contained brief and an optional structured return schema. Every invocation starts a fresh session. |
-| **Model policy** | `{ instanceId, model, options? }` supplied as data. Callers can override it per run. |
+| **Model policy** | Two shared profiles in `~/.config/t3-workflows/models.json`. Callers can override any role per run. |
 | **Persistent memory** | `T3.store` key-value records namespaced by repository and PR. No external database, RAG system or custom memory service. |
 | **Strategic orchestrator** | Outside this repository for now. Chooses which PRs/issues to work on; workflows stay independent of any one project. |
 
@@ -335,11 +337,124 @@ correction receives a compact representation of the attempt history instead of a
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
+## Model configuration
+
+Model selection is centralized. Workflows name only two shared profiles:
+
+| Profile | Used for |
+| --- | --- |
+| `primary` | Ordinary assessment, decomposition, planning, implementation and correction. |
+| `strong` | Complex diagnosis, architectural reasoning, escalation and independent review. |
+
+Personal provider and model choices live **outside the repository**:
+
+```text
+~/.config/t3-workflows/models.json
+```
+
+Format:
+
+```json
+{
+  "profiles": {
+    "primary": {
+      "instanceId": "opencode",
+      "model": "<provider>/<routine-model>",
+      "fallbacks": [
+        { "instanceId": "opencode", "model": "<provider>/<fallback-model>" }
+      ]
+    },
+    "strong": {
+      "instanceId": "opencode",
+      "model": "<provider>/<strong-model>",
+      "options": [{ "id": "reasoningEffort", "value": "medium" }],
+      "fallbacks": [
+        { "instanceId": "opencode", "model": "<provider>/<fallback-model>" }
+      ]
+    }
+  },
+  "workflows": {}
+}
+```
+
+`instanceId` stays `opencode` (the T3 runtime instance). `model` is OpenCode's `provider/model`
+slug. List the models your installation exposes:
+
+```sh
+opencode models
+opencode models | grep '^commandcode/'
+```
+
+To switch a profile, edit that one file. New runs pick it up. Runs already in progress or paused
+keep the models they resolved, because resolution happens inside a journaled `models` step. Optional
+per-workflow overrides go under `workflows`:
+
+```json
+{
+  "workflows": {
+    "issue-assess": { "stronger": "primary" },
+    "pr-prepare": {
+      "correction": { "instanceId": "opencode", "model": "<provider>/<model>" }
+    }
+  }
+}
+```
+
+Precedence, highest first:
+
+1. explicit invocation override: `payload.models.<role>`
+2. workflow-specific configuration: `workflows.<workflow>.<role>`
+3. shared profile: `profiles.primary` or `profiles.strong`
+
+### Fallbacks
+
+Each profile and each workflow-specific or invocation override may declare `fallbacks`. They are
+tried in order after the primary candidate. The list is finite, so an identical fallback is one
+bounded retry, not a loop.
+
+A fallback is attempted only for confirmed provider availability failures: rate limits, exhausted
+quotas, model-access or authorization errors, unreachable providers and turns that died before
+completing. It is **not** attempted for an agent that produced incorrect code, failed a test, timed
+out or returned output that did not match its schema. The raw failure reason is recorded; T3
+collapses some provider errors into “the agent’s turn was cut short”, which is treated as a bounded
+availability failure.
+
+Read-only agents retry on a fresh session. A mutating agent (for example `pr-prepare` correction)
+is retried only when the failed session left the worktree unchanged; if it left changes or moved
+HEAD, the workflow blocks and reports `fallback-blocked` so a caller can reconcile before trying
+again. The result records every attempted model with its reason and the model that actually ran.
+
+A missing config file, missing profile, unknown workflow or role in the config file, or malformed
+model fails the `models` step with the path and the available options. There is no silent fallback
+to OpenCode Go or another provider. [`docs/models.example.json`](docs/models.example.json) is a
+template: replace the `<provider>/<...>` placeholders with ids printed by `opencode models`. The
+real file is never committed.
+
+Continued-thread follow-ups (for example `issue-decompose`’s audit and revision turns) keep the
+session that already succeeded. Fallback applies when a fresh agent session starts; a later turn has
+no self-contained plan to replay on a different model.
+
+Only workflows listed in the role table are valid keys under `workflows`; an unknown workflow or
+role is rejected rather than ignored.
+
+Role mapping is central in [`workflows/models/config.ts`](workflows/models/config.ts):
+
+| Workflow | Roles |
+| --- | --- |
+| `codebase-analysis` | `explore` → primary, `analyze` → strong |
+| `issue-assess` | `assessment` → primary, `stronger` → strong |
+| `issue-decompose` | `decomposition` → primary, `assessment` → primary, `stronger` → strong |
+| `pr-prepare` | `correction` → primary, `diagnosis` → strong |
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
 ## Repository layout
 
 ```text
 workflows/                    T3 workflow definitions (loaded by T3)
-  codebase-analysis.ts        read-only DeepSeek -> GPT investigation
+  models/config.ts            shared primary/strong model resolution
+  models/agent.ts             bounded fallback runner and failure classification
+  codebase-analysis.ts        read-only primary -> strong investigation
   issue-assess-v8.ts          read-only issue readiness assessment (v7 and v8)
   issue-assess/
     definition.ts             shared v7/v8 body and schemas
@@ -356,12 +471,14 @@ workflows/                    T3 workflow definitions (loaded by T3)
     engine-ci.ts              provider adapters and normalized check observations
     engine-git.ts             async Git/process integration
 tests/
+  models.test.ts              model profile resolution and precedence tests
   issue-assess.test.ts        issue routing and staleness tests
   issue-decompose.test.ts     semantic coverage, graph, recovery and publication tests
   pr-delivery.test.ts         Node tests for pure logic and Git boundaries
   pr-delivery.ci.test.ts      provider-neutral verification tests
 archive/                      definitions and history T3 must not load
 docs/
+  models.example.json         template for ~/.config/t3-workflows/models.json
   issue-assess.md             assessment inputs, context, outcomes, limitations
   issue-decompose.md          decomposition contract, validation, publication and recovery
   pr-delivery.md              inputs, memory, policy, limitations
@@ -380,9 +497,9 @@ dot-files and folders are ignored by the loader.
 
 - **T3 Code** with **Settings → Labs → Workflows** enabled.
 - The **`t3` CLI** installed by T3 Code.
-- **Provider instances** enabled for the models a workflow uses:
-  - `codebase-analysis` defaults to `opencode` (DeepSeek) and `codex` (GPT);
-  - `pr-prepare` and `pr-delivery` require a correction model, for example `opencode`.
+- **Provider instances** enabled for the models in your configuration file:
+  - the `opencode` runtime instance is required by the shared profile examples;
+  - `pr-prepare` and `pr-delivery` use the `correction` role from the `primary` profile.
 - **A registered T3 project** for the target repository. Agent steps accept a project id or an
   absolute folder, but a local folder must already be registered.
 - For `pr-delivery`: an authenticated **`gh`** CLI. GitHub Actions logs and retries use `gh`.
@@ -437,10 +554,10 @@ no lease itself; its children do.
 
 A minimal, read-only workflow that demonstrates typed communication between two models:
 
-1. **explore** — DeepSeek via OpenCode reads the repository and returns structured findings:
+1. **explore** — the `primary` profile reads the repository and returns structured findings:
    summary, relevant files, evidence (path, line range, quote), uncertainties.
-2. **analyze** — GPT via Codex receives those findings as data, treats them as hypotheses, verifies
-   the important claims in the same repository, and returns an assessment.
+2. **analyze** — the `strong` profile receives those findings as data, treats them as hypotheses,
+   verifies the important claims in the same repository, and returns an assessment.
 3. **report** — a deterministic step assembles both results into the workflow's typed return value.
 
 ```sh
@@ -449,7 +566,7 @@ t3 workflow start codebase-analysis \
   --key "codebase-analysis/auth"
 ```
 
-Override models per run without changing the body:
+Override models for one run without changing the body or the shared profiles:
 
 ```sh
 t3 workflow start codebase-analysis \
@@ -457,8 +574,8 @@ t3 workflow start codebase-analysis \
     "project":"/absolute/path/to/repo",
     "question":"How does authentication work?",
     "models":{
-      "explore":{"instanceId":"opencode","model":"opencode-go/deepseek-v4-pro"},
-      "analyze":{"instanceId":"codex","model":"gpt-6.1-sol","options":[{"id":"reasoningEffort","value":"high"}]}
+      "explore":{"instanceId":"opencode","model":"<provider>/<model>"},
+      "analyze":{"instanceId":"opencode","model":"<provider>/<model>","options":[{"id":"reasoningEffort","value":"medium"}]}
     }
   }' \
   --key "codebase-analysis/auth-strong"
@@ -470,8 +587,8 @@ Read-only assessment of whether an issue is sufficiently defined, still relevant
 sized and ready for an inexpensive coding model. It retrieves the issue, labels, comments, linked
 issues, PRs, base commit and a bounded set of repository documentation; extracts acceptance
 requirements with configurable multilingual headings; then routes deterministic labels and runs a
-fresh DeepSeek assessment only for `ready`/`ready-for-agent` issues. An optional stronger model
-reviews low-confidence or contradictory assessments.
+fresh `primary` assessment only for `ready`/`ready-for-agent` issues. The `strong` profile reviews
+low-confidence or contradictory assessments.
 
 The result keeps six independent dimensions — relevance, requirements, granularity, dependencies,
 decomposition and execution eligibility — alongside a compatible top-level outcome. Completion is
@@ -486,18 +603,16 @@ t3 workflow start issue-assess \
     "project":"/absolute/path/to/registered/project",
     "repository":"owner/repo",
     "issue":42,
-    "models":{
-      "assessment":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"},
-      "stronger":{"instanceId":"opencode","model":"openai/gpt-6.2-sol","options":[{"id":"reasoningEffort","value":"high"}]}
-    },
     "requirements":{"acceptanceHeadings":["criteri di accettazione"]},
     "exploration":{"timeoutMinutes":20,"advisoryToolCalls":60}
   }' \
   --key "issue-assess/owner-repo-42-20261128"
 ```
 
-`stronger` is optional and is used only when the first assessment reports low confidence,
-contradictory evidence or substantial architectural uncertainty. `requirements.acceptanceHeadings`
+`models.assessment` and `models.stronger` are optional; when present they override the shared
+profiles for this run. The `strong` profile is used only when the first assessment reports low
+confidence, contradictory evidence or substantial architectural uncertainty.
+`requirements.acceptanceHeadings`
 adds to the built-in list, and `exploration` sets the agent timeout and advisory tool-call budget;
 elapsed time and reported tool calls are returned, and an exhausted budget caps confidence at
 medium. The result includes the assessed base SHA and issue revision so downstream workflows can
@@ -518,17 +633,14 @@ t3 workflow start issue-decompose \
     "project":"/absolute/path/to/registered/project",
     "repository":"owner/repo",
     "issue":143,
-    "models":{
-      "decomposition":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"},
-      "stronger":{"instanceId":"opencode","model":"openai/gpt-6.2-sol","options":[{"id":"reasoningEffort","value":"high"}]}
-    },
     "publication":{"mode":"preview"}
   }' \
   --key "issue-decompose/owner-repo-143-20261129"
 ```
 
-`publication.mode` is `publish` by default; `preview` runs the full decomposition and validation
-without creating anything. In publish mode the workflow takes an exclusive parent lease, revalidates
+Decomposition, assessment and independent review use the shared profiles; `models` can override
+any role for a single run. `publication.mode` is `publish` by default; `preview` runs the full
+decomposition and validation without creating anything. In publish mode the workflow takes an exclusive parent lease, revalidates
 the parent, creates or reuses one issue per slice with a stable intent, links native sub-issues and
 adds native blocked-by edges, then verifies them. The intent (repository + parent + slice + title)
 is persisted before the remote call and embedded in the issue marker; a resumed run enumerates the
@@ -548,7 +660,7 @@ published. Details and recovery semantics are in
 ### pr-prepare
 
 Brings an existing PR to a verified, merge-ready state and **never merges**. It owns initialization,
-the worktree, CI observation, corrections, persistent memory, progress/stagnation, optional GPT
+the worktree, CI observation, corrections, persistent memory, progress/stagnation, strong-profile
 diagnosis and readiness assessment.
 
 ```sh
@@ -558,7 +670,6 @@ t3 workflow start pr-prepare \
     "worktree":"/absolute/path/to/isolated/worktree",
     "repository":"owner/repo",
     "pullRequest":123,
-    "models":{"correction":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"}},
     "verification":{
       "require":["ci/circleci: check","test"],
       "providers":["circleci","github-actions"],
@@ -622,7 +733,6 @@ t3 workflow start pr-delivery \
     "worktree":"/absolute/path/to/isolated/worktree",
     "repository":"owner/repo",
     "pullRequest":123,
-    "models":{"correction":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"}},
     "verification":{
       "require":["ci/circleci: check","test"],
       "providers":["circleci","github-actions"],
@@ -650,7 +760,7 @@ is the head and its base is current.
 Run the local decision tests:
 
 ```sh
-node --test --experimental-strip-types tests/issue-assess.test.ts tests/issue-assess.v7.test.ts tests/issue-decompose.test.ts tests/pr-delivery.test.ts tests/pr-delivery.ci.test.ts
+node --test --experimental-strip-types tests/models.test.ts tests/issue-assess.test.ts tests/issue-assess.v7.test.ts tests/issue-decompose.test.ts tests/pr-delivery.test.ts tests/pr-delivery.ci.test.ts
 ```
 
 The tests use temporary disposable Git repositories for diff, fingerprint, worktree-identity and
@@ -659,7 +769,7 @@ commit/push recovery checks. They never run a target project's test suite.
 Rules for changing a workflow:
 
 - Read [`AGENTS.md`](AGENTS.md) and [`docs/t3-workflow-api.md`](docs/t3-workflow-api.md) first.
-- Keep the procedure in TypeScript and model policy in data.
+- Keep the procedure in TypeScript and model policy in the shared profiles.
 - Use T3 primitives; do not add an orchestration layer.
 - Never import from `effect`; `T3`, `Effect`, `Schema`, `Option`, `Duration` and `Schedule` are globals.
 - Only erasable TypeScript: no `enum`, `namespace` or parameter properties.
@@ -667,7 +777,9 @@ Rules for changing a workflow:
 - Keep primitive names unique within a run; loops need distinct names.
 - Bump `version` when changing a body that has unfinished runs, and keep the old version until those
   runs end.
-- Accept the target project as payload; never hardcode a repository, branch or model id.
+- Accept the target project as payload; never hardcode a repository, branch or model id. Register
+  the workflow's roles in [`workflows/models/config.ts`](workflows/models/config.ts) and resolve them in one
+  journaled `models` step.
 
 `pr-delivery` is the current production-oriented workflow. Version 1 was retired after its last run
 ended blocked with no active, paused or awaiting-recovery run; its final state is preserved in
@@ -709,7 +821,19 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   the running definition until a restart; new paths with a bumped version were the reliable way to
   validate changes without restarting. The catalog reload caveat is recorded in
   [`docs/t3-workflow-api.md`](docs/t3-workflow-api.md).
-- **`codebase-analysis`:** a full DeepSeek → GPT → report run completed with a schema-valid result.
+- **Central model configuration (2026-11-30):** `tests/models.test.ts` covers profile defaults,
+  invocation and workflow-specific precedence, missing profiles/files, malformed models, fallback
+  ordering, availability classification, bounded identical retries, mutating-session reconciliation
+  and a static check that every agent-driven definition resolves through the journaled `models` step
+  with no hardcoded provider id. The full local suite passes 114 tests. A live T3 probe resolved the
+  real `primary` profile and completed on instance `opencode` with model
+  `commandcode/deepseek/deepseek-v4.1-flash`; a second run with an explicit payload override used
+  `commandcode/deepseek/deepseek-v4.1-flash-fast`. The fallback probe `f4d5a85b855ecd6a3daaf29fe2e49c46`
+  failed over from an invalid model to `commandcode/deepseek/deepseek-v4.1-flash` and completed; the
+  identical-fallback probe `59a12b6545370a8080717640ac6fc626` made exactly two attempts and stopped.
+  No active, paused or awaiting-recovery workflow existed when the bodies changed, so no run's models
+  were altered.
+- **`codebase-analysis`:** a full primary → strong → report run completed with a schema-valid result.
 - **`issue-assess`:** 25 deterministic tests pass (14 for version 1, 11 for version 7). Live
   read-only runs routed #166 (Wayfinder) to `not-implementation-issue`, #355 to `requires-human`,
   #141 to `needs-info` and #151 to `needs-triage`. Version 7 was validated on #343 and #143:
@@ -785,7 +909,7 @@ This repository is intentionally small. Add a workflow only for a concrete need,
 composable, and do not pre-build speculative workflows.
 
 1. Read the existing workflow and `docs/t3-workflow-api.md`.
-2. Write the procedure as a T3 workflow; keep model policy in payload data.
+2. Write the procedure as a T3 workflow; keep model policy in the shared profiles.
 3. Add deterministic tests for the decision surface, using temporary repositories where Git is
    involved.
 4. Run a real T3 run against a safe target and record what was actually validated.

@@ -21,17 +21,6 @@ repository, never creates a branch or pull request, and never closes the parent 
   "issue": 143,
   "baseBranch": "main",
   "assessment": { "outcome": "needs-decomposition", "baseSha": "…", "issueRevision": "…" },
-  "models": {
-    "decomposition": {
-      "instanceId": "opencode",
-      "model": "opencode-go/deepseek-v4.1-flash"
-    },
-    "stronger": {
-      "instanceId": "opencode",
-      "model": "openai/gpt-6.2-sol",
-      "options": [{ "id": "reasoningEffort", "value": "high" }]
-    }
-  },
   "labels": {
     "needsInfo": ["needs-info"],
     "readyForAgent": ["ready-for-agent", "ready"],
@@ -64,10 +53,21 @@ repository, never creates a branch or pull request, and never closes the parent 
 }
 ```
 
-Required: `project`, `repository`, `issue`. The decomposition model defaults to DeepSeek V4.1 Flash
-through OpenCode Go; `models.assessment` defaults to the decomposition model; `models.stronger` is
-optional. `publication.mode` is `"publish"` by default; `"preview"` runs the whole decomposition and
-validation without any GitHub mutation.
+Required: `project`, `repository`, `issue`. `decomposition` and `assessment` resolve the shared
+`primary` profile; `stronger` resolves the shared `strong` profile from
+`~/.config/t3-workflows/models.json`. A per-run `models` entry overrides the corresponding role for
+that run; a `workflows.issue-decompose` entry overrides it for every run. Precedence is invocation
+override, workflow configuration, then shared profile. There is no implicit provider fallback: a
+missing profile, unknown workflow or role in the config file, or malformed model fails the journaled
+`models` step.
+
+Each profile or override may declare ordered `fallbacks`. They are tried only for provider
+availability failures (rate limit, quota, model access, unreachable provider, or a turn that died
+before completing), never for an invalid plan, failed validation, a timeout or output that did not
+match the schema. The list is finite; an identical fallback is one bounded retry. The result's
+`models` array records every attempt, its failure reason and the model that actually ran. See the
+[model configuration](../README.md#model-configuration) section. `publication.mode` is `"publish"`
+by default; `"preview"` runs the whole decomposition and validation without any GitHub mutation.
 
 `publication.inheritLabels` replaces the default inheritance. By default, parent labels that are not
 routing labels (needs-triage / needs-info / ready-for-agent / ready-for-human / wontfix / Wayfinder)

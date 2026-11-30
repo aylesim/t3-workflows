@@ -41,6 +41,13 @@ import {
   verifyRelationships,
 } from "./issue-decompose/github-v2.ts";
 import { assessWorkflowV8 } from "./issue-assess/definition.ts";
+import {
+  configuredModelEntries,
+  modelEntrySchema,
+  modelSchema,
+  resolveWorkflowModels,
+} from "./models/config.ts";
+import { agentWithFallback } from "./models/agent.ts";
 
 const { workflow, step, agent, invoke, title, tags, subject, runs, store } = T3;
 
@@ -48,25 +55,8 @@ const { workflow, step, agent, invoke, title, tags, subject, runs, store } = T3;
 // Models and inputs.
 // ---------------------------------------------------------------------------
 
-const Model = Schema.Struct({
-  instanceId: Schema.String,
-  model: Schema.String,
-  options: Schema.optional(
-    Schema.Array(
-      Schema.Struct({
-        id: Schema.String,
-        value: Schema.Union([Schema.String, Schema.Number, Schema.Boolean]),
-      }),
-    ),
-  ),
-});
-
-const DEEPSEEK = { instanceId: "opencode", model: "opencode-go/deepseek-v4.1-flash" };
-const GPT_SOL_HIGH = {
-  instanceId: "opencode",
-  model: "openai/gpt-6.2-sol",
-  options: [{ id: "reasoningEffort", value: "high" }],
-};
+const Model = modelSchema();
+const ModelEntry = modelEntrySchema();
 
 const LabelMapping = Schema.Struct({
   needsTriage: Schema.optional(Schema.Array(Schema.String)),
@@ -539,15 +529,7 @@ const ResultSchema = Schema.Struct({
     loadedByAgent: Schema.Boolean,
     mode: Schema.String,
   }),
-  models: Schema.Array(
-    Schema.Struct({
-      role: Schema.String,
-      instanceId: Schema.String,
-      model: Schema.String,
-      used: Schema.Boolean,
-      available: Schema.Boolean,
-    }),
-  ),
+  models: Schema.Array(ModelEntry),
   limitations: Schema.Array(Schema.String),
   nextAction: Schema.String,
   sourceLinks: Schema.Array(Schema.String),
@@ -961,6 +943,16 @@ export default workflow(
     yield* tags(["issue-decompose"]);
     yield* subject(`https://github.com/${payload.repository}/issues/${payload.issue}`);
 
+    const resolved = yield* step("models", {
+      returns: Schema.Struct({ decomposition: Model, assessment: Model, stronger: Model }),
+    }, Effect.try({
+      try: () => resolveWorkflowModels({
+        workflow: "issue-decompose",
+        overrides: payload.models,
+      }),
+      catch: (error) => String(error),
+    }));
+
     const clock = yield* step(
       "clock",
       { returns: Schema.Struct({ assessedAt: Schema.String }) },
@@ -996,18 +988,12 @@ export default workflow(
     const maxRevisionAttempts = numberInRange(payload.decomposition?.maxRevisionAttempts, 2, 0, 2);
     const timeoutMinutes = numberInRange(payload.decomposition?.timeoutMinutes, 20, 1, 40);
     const exploreToolCalls = numberInRange(payload.decomposition?.exploreToolCalls, 60, 1, 200);
-    const decompositionModel = payload.models?.decomposition ?? DEEPSEEK;
-    const assessmentModel = payload.models?.assessment ?? decompositionModel;
-    const strongerModel = payload.models?.stronger;
+    const decompositionModel = resolved.decomposition;
+    const assessmentModel = resolved.assessment;
+    const strongerModel = resolved.stronger;
     const runtimeMode = payload.agent?.runtimeMode ?? "full-access";
 
-    const models = [
-      { role: "decomposition", instanceId: decompositionModel.instanceId, model: decompositionModel.model, used: false, available: true },
-      { role: "assessment", instanceId: assessmentModel.instanceId, model: assessmentModel.model, used: false, available: true },
-      ...(strongerModel
-        ? [{ role: "stronger", instanceId: strongerModel.instanceId, model: strongerModel.model, used: false, available: true }]
-        : []),
-    ];
+    const models: any[] = [];
     const limitations: string[] = [];
     const conflicts: string[] = [];
 
@@ -1165,7 +1151,7 @@ export default workflow(
           repository: payload.repository,
           issue: payload.issue,
           baseBranch: payload.baseBranch,
-          models: { assessment: assessmentModel, ...(strongerModel ? { stronger: strongerModel } : {}) },
+          models: { assessment: assessmentModel, stronger: strongerModel },
           labels: payload.labels,
           docs: payload.docs,
           requirements: payload.requirements,
@@ -1184,7 +1170,11 @@ export default workflow(
       }
       assessment = ended.value;
       assessmentSource = "invoked";
-      models[1] = { ...models[1], used: true };
+      if (Array.isArray(ended.value?.models)) {
+        models.push(...ended.value.models);
+      } else {
+        models.push(...configuredModelEntries("assessment", assessmentModel));
+      }
       const after = freshness(assessment);
       if (!after.fresh) {
         staleReasons = after.reasons;
@@ -1199,6 +1189,10 @@ export default workflow(
           },
         };
       }
+    }
+
+    if (assessmentSource === "supplied") {
+      models.push(...configuredModelEntries("assessment", assessmentModel));
     }
 
     const guard = decompositionGuard({
@@ -1228,32 +1222,37 @@ export default workflow(
     const criteriaSelection = criteriaFrom(context, assessment);
 
     // ------------------------------------------------------------------ plan
-    const draft = yield* agent.try("draft", {
-      project: payload.project,
+    const draft = yield* agentWithFallback({
+      agent,
+      name: "draft",
+      role: "decomposition",
       model: decompositionModel,
-      interactionMode: "plan",
-      runtimeMode,
-      timeout: `${timeoutMinutes} minutes`,
-      title: `Decompose issue #${payload.issue}`,
-      returns: PlanSchema,
-      brief: draftBrief({
-        repository: payload.repository,
-        issue: context.base.issue,
-        criteria: criteriaSelection.criteria,
-        basis: criteriaSelection.basis,
-        assessment,
-        docs: context.base.docs,
-        linked: [...context.base.linkedIssues, ...context.base.pullRequests],
-        children: context.parent.children,
-        skill: skill.text,
-        maxSlices,
-        parent: context.parent,
-      }),
+      options: {
+        project: payload.project,
+        interactionMode: "plan",
+        runtimeMode,
+        timeout: `${timeoutMinutes} minutes`,
+        title: `Decompose issue #${payload.issue}`,
+        returns: PlanSchema,
+        brief: draftBrief({
+          repository: payload.repository,
+          issue: context.base.issue,
+          criteria: criteriaSelection.criteria,
+          basis: criteriaSelection.basis,
+          assessment,
+          docs: context.base.docs,
+          linked: [...context.base.linkedIssues, ...context.base.pullRequests],
+          children: context.parent.children,
+          skill: skill.text,
+          maxSlices,
+          parent: context.parent,
+        }),
+      },
     });
+    models.push(...draft.attempts);
     if (draft.outcome === "failed") {
-      models[0] = { ...models[0], available: false };
       return {
-        ...makeFailure(payload, `The decomposition model failed: ${draft.reason}`, clock.assessedAt, context),
+        ...makeFailure(payload, `The decomposition model failed after ${draft.attempts.length} attempt(s): ${draft.reason}`, clock.assessedAt, context),
         assessment: {
           source: assessmentSource,
           fresh: true,
@@ -1265,7 +1264,6 @@ export default workflow(
         models,
       };
     }
-    models[0] = { ...models[0], used: true };
     let plan: ProposedPlan = draft.value as any;
 
     let criteria =
@@ -1329,35 +1327,40 @@ export default workflow(
     // Optional independent review. It is advisory: only deterministic failures block.
     let review: any = null;
     const reviewTriggered =
-      Boolean(strongerModel) &&
-      (validation.warnings.length > 0 ||
-        plan.confidence === "low" ||
-        plan.slices.length >= 6 ||
-        criteriaSelection.basis !== "extracted" ||
-        !validation.ok);
-    if (strongerModel && reviewTriggered) {
-      const reviewed = yield* agent.try("stronger-review", {
-        project: payload.project,
+      validation.warnings.length > 0 ||
+      plan.confidence === "low" ||
+      plan.slices.length >= 6 ||
+      criteriaSelection.basis !== "extracted" ||
+      !validation.ok;
+    if (reviewTriggered) {
+      const reviewed = yield* agentWithFallback({
+        agent,
+        name: "stronger-review",
+        role: "stronger",
         model: strongerModel,
-        interactionMode: "plan",
-        runtimeMode,
-        timeout: `${timeoutMinutes} minutes`,
-        title: `Review decomposition issue #${payload.issue}`,
-        returns: ReviewSchema,
-        brief: reviewBrief({
-          repository: payload.repository,
-          issue: context.base.issue,
-          criteria,
-          plan,
-          assessment,
-          children: context.parent.children,
-        }),
+        options: {
+          project: payload.project,
+          interactionMode: "plan",
+          runtimeMode,
+          timeout: `${timeoutMinutes} minutes`,
+          title: `Review decomposition issue #${payload.issue}`,
+          returns: ReviewSchema,
+          brief: reviewBrief({
+            repository: payload.repository,
+            issue: context.base.issue,
+            criteria,
+            plan,
+            assessment,
+            children: context.parent.children,
+          }),
+        },
       });
+      models.push(...reviewed.attempts);
       if (reviewed.outcome === "failed") {
-        models[2] = { ...models[2], available: false };
-        limitations.push(`Stronger review unavailable: ${reviewed.reason}`);
+        limitations.push(
+          `Stronger review unavailable after ${reviewed.attempts.length} attempt(s): ${reviewed.reason}`,
+        );
       } else {
-        models[2] = { ...models[2], used: true };
         review = reviewed.value;
         if (!review.approved && revisionAttempts < maxRevisionAttempts) {
           revisionAttempts += 1;
