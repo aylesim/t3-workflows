@@ -728,7 +728,7 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   `inconclusive` by the semantic audit (the RLS/insert path for an external Discovery was not
   authorized, and a failing negative had no owning repair); `8e9cdcbeb878e4309a414dadcf6e4264`
   passed the audit after one bounded revision with 9 verbatim obligations mapped to concrete
-  acceptance criteria across 6 slices; the final bytes (`1a382b3d3c32b1b2c76c497a1b613673`)
+  acceptance criteria across 6 slices; the final committed bytes (`525409048f0714a5a2b1ddf24a0da162`)
   re-ran and were rejected as `inconclusive` because the product retriever cannot produce the
   corpus's project and opportunity subjects as written. No GitHub issue was created or changed. Live publication,
   native relationship creation and interrupted-run recovery were not exercised because no

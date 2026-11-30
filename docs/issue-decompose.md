@@ -288,11 +288,16 @@ Live read-only previews against `aylesim/ContextNetwork` issue #143 at base
 - `8e9cdcbeb878e4309a414dadcf6e4264` — v2, supplied assessment. The audit passed after one bounded
   revision (`attempts: 2`): 9 verbatim obligations mapped to concrete acceptance criteria across 6
   slices. 16m06s. This is the representative semantic preview below.
-- `1a382b3d3c32b1b2c76c497a1b613673` — the final published bytes, supplied assessment. The audit
-  rejected a different plan after one revision: the product retriever admits only person and
-  organization subjects, while the rubric requires project and opportunity subjects, so the retriever
-  obligation was presented as deliverable without a verified path. `inconclusive`; nothing was
-  published. 18m20s. This confirms the guardrail runs on the shipped code.
+- `525409048f0714a5a2b1ddf24a0da162` — the final committed bytes, supplied assessment. The audit
+  rejected a different generated plan after one revision (one narrowed obligation and one missing
+  verification): the product retriever admits only person and organization subjects, while the
+  rubric requires project and opportunity subjects, so the retriever obligation was presented as
+  deliverable without a verified path. `inconclusive`; nothing was published. 13m45s. This confirms
+  the guardrail runs on the shipped code.
+
+The passing preview (`8e9cdcb…`) was produced by the same v2 decomposition and audit logic as the
+final commit. The final commit changed only the publication recovery path and result assembly
+(intent/state safety and a shared requirements summary); the semantic preview itself is unchanged.
 
 No issue was created, edited, labelled or closed on ContextNetwork. Live publication, native
 relationship creation and an interrupted live publication were **not** exercised because no
