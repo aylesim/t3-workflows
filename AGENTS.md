@@ -17,7 +17,9 @@ workflow, and check the installed T3 build when the API is unclear.
 - Bump `version` when changing a body that has unfinished runs, and keep the old version until those
   runs end.
 - Accept the target project as payload, never hardcode a repository or folder. Model ids belong in
-  `~/.config/t3-workflows/models.json`, never in a workflow body.
+  `~/.config/t3-workflows/models.json`, never in a workflow body. Resolve models through
+  `workflows/models/config.ts` and start fresh agent sessions through `workflows/models/agent.ts` so
+  configured fallbacks and attempt recording apply.
 - Analysis workflows are read-only: `interactionMode: "plan"`, an explicit read-only brief, and no
   write steps.
 - Add a workflow only for a concrete need. Do not pre-build the future workflows listed in the

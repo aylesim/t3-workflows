@@ -73,8 +73,8 @@ Required: `project`, `repository`, `pullRequest`.
 | --- | --- |
 | `project` | Registered T3 project or main repository folder. The workflow resolves the main worktree from it. |
 | `worktree` | Optional existing isolated worktree to adopt. It must be clean, on the PR head branch (or detached at the exact head), and at the PR head. Without it, a detached worktree is created at `<main-worktree>-pr-<number>`; an existing path is never overwritten. |
-| `models.correction` | Optional per-run override for the fresh-session coding model. Defaults to the shared `primary` profile. |
-| `models.diagnosis` | Optional per-run override for the specialist model. Defaults to the shared `strong` profile. If the configured model is unavailable, the workflow records the failure and does not substitute another provider. |
+| `models.correction` | Optional per-run override for the fresh-session coding model. Defaults to the shared `primary` profile. Provider availability failures may try the configured fallbacks; a failed session that left worktree changes blocks instead of retrying until the changes are reconciled. |
+| `models.diagnosis` | Optional per-run override for the specialist model. Defaults to the shared `strong` profile. Provider availability failures may try the configured fallbacks; the result records every attempt and the model that actually ran. |
 | `verification.require` | Explicit check identities that must execute and pass, regardless of provider, for example `["ci/circleci: check", "test"]`. When omitted, every observed check is authoritative. Any observed failure blocks, even if GitHub does not mark it required. |
 | `verification.providers` | Optional filter: `github-actions`, `circleci`, `github-status`, `other`. |
 | `verification.includeMergeRef` | Accept GitHub Actions checks on the synthetic PR merge commit when its second parent is the PR head and its base is current. Default `true`. |

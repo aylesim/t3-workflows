@@ -2,7 +2,13 @@
   "profiles": {
     "primary": {
       "instanceId": "opencode",
-      "model": "provider/your-primary-model"
+      "model": "provider/your-primary-model",
+      "fallbacks": [
+        {
+          "instanceId": "opencode",
+          "model": "provider/your-primary-fallback"
+        }
+      ]
     },
     "strong": {
       "instanceId": "opencode",
@@ -11,6 +17,12 @@
         {
           "id": "reasoningEffort",
           "value": "medium"
+        }
+      ],
+      "fallbacks": [
+        {
+          "instanceId": "opencode",
+          "model": "provider/your-strong-fallback"
         }
       ]
     }

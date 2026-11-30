@@ -57,9 +57,16 @@ Required: `project`, `repository`, `issue`. Everything else is optional.
 profile from `~/.config/t3-workflows/models.json`. A per-run `models.assessment` or
 `models.stronger` object overrides the corresponding role for that run; a `workflows.issue-assess`
 entry in the config file overrides it for every run. Precedence is invocation override, workflow
-configuration, then shared profile. There is no fallback: a missing profile, unknown workflow or
-role in the config file, or malformed model fails the journaled `models` step before any agent runs.
-See the [model configuration](../README.md#model-configuration) section for the file format.
+configuration, then shared profile. There is no implicit provider fallback: a missing profile,
+unknown workflow or role in the config file, or malformed model fails the journaled `models` step
+before any agent runs.
+
+Each profile or override may declare ordered `fallbacks`. They are tried only for provider
+availability failures (rate limit, quota, model access, unreachable provider, or a turn that died
+before completing), never for an incorrect assessment, a failed check, a timeout or output that did
+not match the schema. The list is finite; an identical fallback is one bounded retry. The result's
+`models` array records every attempt, its failure reason and the model that actually ran. See the
+[model configuration](../README.md#model-configuration) section for the file format.
 
 `requirements.acceptanceHeadings` **adds** headings to a built-in multilingual list (English,
 Italian, Spanish, French, German, Portuguese and Dutch variants). Matching is language-independent:

@@ -8,8 +8,11 @@ import { test } from "node:test";
 import {
   DEFAULT_MODEL_CONFIG_PATH,
   WORKFLOW_ROLES,
+  configuredModelEntries,
+  modelCandidates,
   resolveWorkflowModels,
 } from "../workflows/models/config.ts";
+import { agentWithFallback, isAvailabilityFailure } from "../workflows/models/agent.ts";
 
 const PRIMARY = {
   instanceId: "opencode",
@@ -203,6 +206,174 @@ test("an unknown role key fails instead of falling back", async () => {
   );
 });
 
+test("fallbacks are preserved and ordered, including an identical fallback", async () => {
+  const alternate = { instanceId: "opencode", model: "example/alternate-model" };
+  await withConfig(
+    {
+      profiles: {
+        primary: { ...PRIMARY, fallbacks: [PRIMARY, alternate] },
+        strong: STRONG,
+      },
+    },
+    (path) => {
+      const models = resolveWorkflowModels({ workflow: "issue-assess", configPath: path });
+      assert.deepEqual(models.assessment.fallbacks, [PRIMARY, alternate]);
+      assert.deepEqual(modelCandidates(models.assessment), [PRIMARY, PRIMARY, alternate]);
+      assert.deepEqual(configuredModelEntries("assessment", models.assessment), [
+        { role: "assessment", instanceId: PRIMARY.instanceId, model: PRIMARY.model, used: false, available: true },
+        { role: "assessment", instanceId: PRIMARY.instanceId, model: PRIMARY.model, used: false, available: true },
+        { role: "assessment", instanceId: alternate.instanceId, model: alternate.model, used: false, available: true },
+      ]);
+    },
+  );
+});
+
+test("a malformed fallback fails instead of being skipped", async () => {
+  await withConfig(
+    {
+      profiles: {
+        primary: { ...PRIMARY, fallbacks: [{ instanceId: "opencode" }] },
+        strong: STRONG,
+      },
+    },
+    (path) => {
+      assert.throws(
+        () => resolveWorkflowModels({ workflow: "issue-assess", configPath: path }),
+        /profiles\.primary\.fallbacks\[0\] in .* has no non-empty "model"/,
+      );
+    },
+  );
+});
+
+test("fallback classification covers availability failures but not task or output failures", () => {
+  for (const reason of [
+    "Model unavailable: commandcode/definitely-not-a-model",
+    "the agent's turn was cut short: failed",
+    "the agent could not be started: 429 Too Many Requests",
+    "resource_exhausted: quota exceeded",
+    "401 Unauthorized",
+    "403 Forbidden",
+    "503 Service Unavailable",
+    "ECONNREFUSED",
+  ]) {
+    assert.equal(isAvailabilityFailure(reason), true, reason);
+  }
+  for (const reason of [
+    "the agent's result did not fit: expected string",
+    "the agent did not return a result: its turn ended with none accepted",
+    "the agent's turn was stopped: it was not done after 25 minutes",
+    "assertion failed: expected 1 test to pass",
+    "the correction produced incorrect code",
+  ]) {
+    assert.equal(isAvailabilityFailure(reason), false, reason);
+  }
+});
+
+function effect(value: unknown) {
+  return { [Symbol.iterator]: function* () { return value; } };
+}
+
+function runAgentEffect(makeEffect: () => any) {
+  const previous = (globalThis as any).Effect;
+  (globalThis as any).Effect = { gen: (fn: any) => fn() };
+  try {
+    const input = makeEffect();
+    let step = input.next();
+    while (!step.done) step = input.next(step.value);
+    return step.value;
+  } finally {
+    (globalThis as any).Effect = previous;
+  }
+}
+
+function fallbackHarness(
+  results: Array<{ outcome: "done" | "failed"; reason?: string; value?: unknown }>,
+  beforeFallback?: (failure: any) => unknown,
+) {
+  const calls: string[] = [];
+  const agent = {
+    try: (name: string) => {
+      calls.push(name);
+      return effect(results.shift());
+    },
+  };
+  const input = {
+    agent,
+    name: "probe",
+    role: "probe",
+    model: { ...PRIMARY, fallbacks: [PRIMARY] },
+    options: { project: "/tmp" },
+    ...(beforeFallback ? { beforeFallback: (failure: any) => beforeFallback(failure) } : {}),
+  };
+  return { calls, run: () => runAgentEffect(() => agentWithFallback(input)) };
+}
+
+test("an available primary does not try the fallback", () => {
+  const harness = fallbackHarness([{ outcome: "done", value: "ok" }]);
+  const result = harness.run();
+  assert.deepEqual(harness.calls, ["probe"]);
+  assert.equal(result.attempts.length, 1);
+  assert.equal(result.attempts[0].used, true);
+  assert.equal(result.model.model, PRIMARY.model);
+});
+
+test("an availability failure falls back once", () => {
+  const harness = fallbackHarness([
+    { outcome: "failed", reason: "the agent's turn was cut short: failed" },
+    { outcome: "done", value: "ok" },
+  ]);
+  const result = harness.run();
+  assert.deepEqual(harness.calls, ["probe", "probe-fallback-1"]);
+  assert.deepEqual(result.attempts.map((attempt: any) => attempt.used), [false, true]);
+  assert.match(result.attempts[0].reason, /cut short/);
+  assert.equal(result.model.model, PRIMARY.model);
+});
+
+test("an output failure does not fall back", () => {
+  const harness = fallbackHarness([
+    { outcome: "failed", reason: "the agent's result did not fit: expected string" },
+  ]);
+  const result = harness.run();
+  assert.deepEqual(harness.calls, ["probe"]);
+  assert.equal(result.attempts.length, 1);
+  assert.equal(result.attempts[0].available, true);
+});
+
+test("an identical fallback is a single bounded retry", () => {
+  const harness = fallbackHarness([
+    { outcome: "failed", reason: "429 rate limit" },
+    { outcome: "failed", reason: "429 rate limit" },
+  ]);
+  const result = harness.run();
+  assert.deepEqual(harness.calls, ["probe", "probe-fallback-1"]);
+  assert.equal(result.attempts.length, 2);
+  assert.equal(result.outcome, "failed");
+});
+
+test("a mutating fallback is refused when reconciliation finds changes", () => {
+  const harness = fallbackHarness(
+    [{ outcome: "failed", reason: "the agent's turn was cut short: failed" }],
+    () => effect({ safe: false, detail: "left 2 changed files" }),
+  );
+  const result = harness.run();
+  assert.deepEqual(harness.calls, ["probe"]);
+  assert.equal(result.fallbackBlocked.detail, "left 2 changed files");
+  assert.equal(result.attempts.length, 1);
+});
+
+test("a mutating fallback proceeds when reconciliation is clean", () => {
+  const harness = fallbackHarness(
+    [
+      { outcome: "failed", reason: "the agent's turn was cut short: failed" },
+      { outcome: "done", value: "ok" },
+    ],
+    () => effect({ safe: true, detail: "" }),
+  );
+  const result = harness.run();
+  assert.deepEqual(harness.calls, ["probe", "probe-fallback-1"]);
+  assert.equal(result.attempts[1].used, true);
+});
+
 const WORKFLOW_ROOT = fileURLToPath(new URL("../workflows", import.meta.url));
 
 async function workflowSources(): Promise<Array<{ path: string; text: string }>> {
@@ -220,9 +391,11 @@ test("every agent-driven workflow resolves through the shared configuration", as
   const sources = await workflowSources();
   let checked = 0;
   for (const source of sources) {
-    if (!/\bagent(?:\.try)?\s*\(/.test(source.text)) continue;
+    if (source.path.includes(`${WORKFLOW_ROOT}/models/`)) continue;
+    if (!/\bagent(?:\.try)?\s*\(|\bagentWithFallback\s*\(/.test(source.text)) continue;
     checked += 1;
     assert.match(source.text, /resolveWorkflowModels/, `${source.path} must import resolveWorkflowModels`);
+    assert.match(source.text, /agentWithFallback/, `${source.path} must start agents through the fallback runner`);
     assert.match(source.text, /step\("models"/, `${source.path} must resolve models in a journaled step`);
     const names = [...source.text.matchAll(/resolveWorkflowModels\(\{\s*workflow:\s*"([^"]+)"/g)]
       .map((match) => match[1]);

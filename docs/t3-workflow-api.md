@@ -228,6 +228,20 @@ installed `app.asar`, in addition to the official authoring skill:
   feature worktree by absolute path, which validates the resolver without copying definitions.
 - The live probe completed on `opencode` with `commandcode/deepseek/deepseek-v4.1-flash`; an explicit
   payload override selected `commandcode/deepseek/deepseek-v4.1-flash-fast`.
+- `agent.try` returns `outcome: "done"` on success and `"failed"` on failure. For an invalid model
+  id, its reason is generic (`the agent's turn was cut short: failed`); the detailed
+  `Model unavailable: <id>` is only on the thread record. Treating a cut-short turn as a bounded
+  availability failure is therefore the practical recovery signal; output-schema failures
+  (`result did not fit`, `did not return a result`) and timeouts (`turn was stopped`) are not
+  classified as availability failures.
+- Each fallback attempt needs its own primitive name (`<name>-fallback-<n>`); reusing the primary
+  name would replay the primary's journal entry instead of starting a new turn.
+- A mutating correction can be retried only after checking the worktree. `attemptDiff` after the
+  failure distinguishes a clean session from one that left changes or moved HEAD; the latter blocks
+  with `fallback-blocked` rather than retrying blindly.
+- Live fallback probe `f4d5a85b855ecd6a3daaf29fe2e49c46` tried an invalid primary, then
+  `commandcode/deepseek/deepseek-v4.1-flash`, and completed. The identical-fallback probe
+  `59a12b6545370a8080717640ac6fc626` made exactly two attempts and stopped.
 
 ## Repository-specific decisions
 
@@ -258,7 +272,8 @@ installed `app.asar`, in addition to the official authoring skill:
 - Model selection is centralized in `workflows/models/config.ts`. Each workflow resolves its roles in a
   journaled `models` step from `~/.config/t3-workflows/models.json`; a per-run payload override wins,
   then a workflow-specific entry, then the shared `primary` or `strong` profile. No workflow logic
-  branches on a provider, and there is no fallback model.
+  branches on a provider. Configured fallbacks are finite and are attempted only for provider
+  availability failures.
 - Read-only workflows use `interactionMode: "plan"` plus an explicit brief. Plan mode is an
   interaction contract, not a sandbox; do not run untrusted workflows with write-capable modes.
 

@@ -359,12 +359,18 @@ Format:
   "profiles": {
     "primary": {
       "instanceId": "opencode",
-      "model": "<provider>/<routine-model>"
+      "model": "<provider>/<routine-model>",
+      "fallbacks": [
+        { "instanceId": "opencode", "model": "<provider>/<fallback-model>" }
+      ]
     },
     "strong": {
       "instanceId": "opencode",
       "model": "<provider>/<strong-model>",
-      "options": [{ "id": "reasoningEffort", "value": "medium" }]
+      "options": [{ "id": "reasoningEffort", "value": "medium" }],
+      "fallbacks": [
+        { "instanceId": "opencode", "model": "<provider>/<fallback-model>" }
+      ]
     }
   },
   "workflows": {}
@@ -400,11 +406,33 @@ Precedence, highest first:
 2. workflow-specific configuration: `workflows.<workflow>.<role>`
 3. shared profile: `profiles.primary` or `profiles.strong`
 
+### Fallbacks
+
+Each profile and each workflow-specific or invocation override may declare `fallbacks`. They are
+tried in order after the primary candidate. The list is finite, so an identical fallback is one
+bounded retry, not a loop.
+
+A fallback is attempted only for confirmed provider availability failures: rate limits, exhausted
+quotas, model-access or authorization errors, unreachable providers and turns that died before
+completing. It is **not** attempted for an agent that produced incorrect code, failed a test, timed
+out or returned output that did not match its schema. The raw failure reason is recorded; T3
+collapses some provider errors into “the agent’s turn was cut short”, which is treated as a bounded
+availability failure.
+
+Read-only agents retry on a fresh session. A mutating agent (for example `pr-prepare` correction)
+is retried only when the failed session left the worktree unchanged; if it left changes or moved
+HEAD, the workflow blocks and reports `fallback-blocked` so a caller can reconcile before trying
+again. The result records every attempted model with its reason and the model that actually ran.
+
 A missing config file, missing profile, unknown workflow or role in the config file, or malformed
 model fails the `models` step with the path and the available options. There is no silent fallback
 to OpenCode Go or another provider. [`docs/models.example.json`](docs/models.example.json) is a
 template: replace the `<provider>/<...>` placeholders with ids printed by `opencode models`. The
 real file is never committed.
+
+Continued-thread follow-ups (for example `issue-decompose`’s audit and revision turns) keep the
+session that already succeeded. Fallback applies when a fresh agent session starts; a later turn has
+no self-contained plan to replay on a different model.
 
 Only workflows listed in the role table are valid keys under `workflows`; an unknown workflow or
 role is rejected rather than ignored.
@@ -425,6 +453,7 @@ Role mapping is central in [`workflows/models/config.ts`](workflows/models/confi
 ```text
 workflows/                    T3 workflow definitions (loaded by T3)
   models/config.ts            shared primary/strong model resolution
+  models/agent.ts             bounded fallback runner and failure classification
   codebase-analysis.ts        read-only primary -> strong investigation
   issue-assess-v8.ts          read-only issue readiness assessment (v7 and v8)
   issue-assess/
@@ -793,13 +822,17 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   validate changes without restarting. The catalog reload caveat is recorded in
   [`docs/t3-workflow-api.md`](docs/t3-workflow-api.md).
 - **Central model configuration (2026-11-30):** `tests/models.test.ts` covers profile defaults,
-  invocation and workflow-specific precedence, missing profiles/files, malformed models and a static
-  check that every agent-driven definition resolves through the journaled `models` step with no
-  hardcoded OpenCode Go or non-DeepSeek provider id. The full local suite passes 105 tests. A live
-  T3 probe resolved the real `primary` profile and completed on instance `opencode` with model
+  invocation and workflow-specific precedence, missing profiles/files, malformed models, fallback
+  ordering, availability classification, bounded identical retries, mutating-session reconciliation
+  and a static check that every agent-driven definition resolves through the journaled `models` step
+  with no hardcoded provider id. The full local suite passes 114 tests. A live T3 probe resolved the
+  real `primary` profile and completed on instance `opencode` with model
   `commandcode/deepseek/deepseek-v4.1-flash`; a second run with an explicit payload override used
-  `commandcode/deepseek/deepseek-v4.1-flash-fast`. No active, paused or awaiting-recovery workflow
-  existed when the bodies changed, so no run's models were altered.
+  `commandcode/deepseek/deepseek-v4.1-flash-fast`. The fallback probe `f4d5a85b855ecd6a3daaf29fe2e49c46`
+  failed over from an invalid model to `commandcode/deepseek/deepseek-v4.1-flash` and completed; the
+  identical-fallback probe `59a12b6545370a8080717640ac6fc626` made exactly two attempts and stopped.
+  No active, paused or awaiting-recovery workflow existed when the bodies changed, so no run's models
+  were altered.
 - **`codebase-analysis`:** a full primary → strong → report run completed with a schema-valid result.
 - **`issue-assess`:** 25 deterministic tests pass (14 for version 1, 11 for version 7). Live
   read-only runs routed #166 (Wayfinder) to `not-implementation-issue`, #355 to `requires-human`,

@@ -29,10 +29,23 @@ export type ModelOption = {
   value: string | number | boolean;
 };
 
-export type ModelSpec = {
+export type ModelCandidate = {
   instanceId: string;
   model: string;
   options?: ModelOption[];
+};
+
+export type ModelSpec = ModelCandidate & {
+  fallbacks?: ModelCandidate[];
+};
+
+export type ModelAttempt = {
+  role: string;
+  instanceId: string;
+  model: string;
+  used: boolean;
+  available: boolean;
+  reason?: string;
 };
 
 export type ModelConfig = {
@@ -68,6 +81,69 @@ export const WORKFLOW_ROLES: Record<string, Record<string, string>> = {
     analyze: "strong",
   },
 };
+
+/**
+ * Schema for one model spec, including its fallback candidates. It is a
+ * function because the workflow runtime supplies `Schema` as a global and the
+ * resolver module stays importable by plain Node tests.
+ */
+export function modelSchema(): any {
+  const options = Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        value: Schema.Union([Schema.String, Schema.Number, Schema.Boolean]),
+      }),
+    ),
+  );
+  const candidate = Schema.Struct({ instanceId: Schema.String, model: Schema.String, options });
+  return Schema.Struct({
+    instanceId: Schema.String,
+    model: Schema.String,
+    options,
+    fallbacks: Schema.optional(Schema.Array(candidate)),
+  });
+}
+
+/** Schema for one recorded model attempt in a workflow result. */
+export function modelEntrySchema(): any {
+  return Schema.Struct({
+    role: Schema.String,
+    instanceId: Schema.String,
+    model: Schema.String,
+    used: Schema.Boolean,
+    available: Schema.Boolean,
+    reason: Schema.optional(Schema.String),
+  });
+}
+
+/** Ordered attempts for one role: the primary candidate first, then fallbacks. */
+export function modelCandidates(model: ModelSpec): ModelCandidate[] {
+  const primary = {
+    instanceId: model.instanceId,
+    model: model.model,
+    ...(model.options ? { options: model.options } : {}),
+  };
+  return [
+    primary,
+    ...(model.fallbacks ?? []).map((fallback) => ({
+      instanceId: fallback.instanceId,
+      model: fallback.model,
+      ...(fallback.options ? { options: fallback.options } : {}),
+    })),
+  ];
+}
+
+/** Configured candidates for a role that did not need an agent attempt. */
+export function configuredModelEntries(role: string, model: ModelSpec): ModelAttempt[] {
+  return modelCandidates(model).map((candidate) => ({
+    role,
+    instanceId: candidate.instanceId,
+    model: candidate.model,
+    used: false,
+    available: true,
+  }));
+}
 
 export function readModelConfig(configPath: string = DEFAULT_MODEL_CONFIG_PATH): ModelConfig {
   let text: string;
@@ -212,6 +288,21 @@ function profileModel(
 }
 
 function normalizeModel(value: unknown, context: string, configPath: string): ModelSpec {
+  const primary = normalizeCandidate(value, context, configPath);
+  if (!isObject(value) || value.fallbacks === undefined) return primary;
+  if (!Array.isArray(value.fallbacks)) {
+    throw new Error(`${context}.fallbacks in ${configPath} must be an array.`);
+  }
+  const fallbacks = value.fallbacks.map((fallback, index) =>
+    normalizeCandidate(fallback, `${context}.fallbacks[${index}]`, configPath),
+  );
+  return {
+    ...primary,
+    ...(fallbacks.length > 0 ? { fallbacks } : {}),
+  };
+}
+
+function normalizeCandidate(value: unknown, context: string, configPath: string): ModelCandidate {
   if (!isObject(value)) {
     throw new Error(`${context} in ${configPath} must be an object with "instanceId" and "model".`);
   }
@@ -222,33 +313,38 @@ function normalizeModel(value: unknown, context: string, configPath: string): Mo
     throw new Error(`${context} in ${configPath} has no non-empty "model".`);
   }
 
-  let options: ModelOption[] | undefined;
-  if (value.options !== undefined) {
-    if (!Array.isArray(value.options)) {
-      throw new Error(`${context}.options in ${configPath} must be an array.`);
-    }
-    options = value.options.map((option, index) => {
-      if (!isObject(option)) {
-        throw new Error(`${context}.options[${index}] in ${configPath} must be an object.`);
-      }
-      if (typeof option.id !== "string" || option.id.trim() === "") {
-        throw new Error(`${context}.options[${index}] in ${configPath} has no non-empty "id".`);
-      }
-      const type = typeof option.value;
-      if (type !== "string" && type !== "number" && type !== "boolean") {
-        throw new Error(
-          `${context}.options[${index}] in ${configPath} must have a string, number or boolean "value".`,
-        );
-      }
-      return { id: option.id, value: option.value as string | number | boolean };
-    });
-  }
-
+  const options = normalizeOptions(value.options, context, configPath);
   return {
     instanceId: value.instanceId,
     model: value.model,
     ...(options ? { options } : {}),
   };
+}
+
+function normalizeOptions(
+  value: unknown,
+  context: string,
+  configPath: string,
+): ModelOption[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new Error(`${context}.options in ${configPath} must be an array.`);
+  }
+  return value.map((option, index) => {
+    if (!isObject(option)) {
+      throw new Error(`${context}.options[${index}] in ${configPath} must be an object.`);
+    }
+    if (typeof option.id !== "string" || option.id.trim() === "") {
+      throw new Error(`${context}.options[${index}] in ${configPath} has no non-empty "id".`);
+    }
+    const type = typeof option.value;
+    if (type !== "string" && type !== "number" && type !== "boolean") {
+      throw new Error(
+        `${context}.options[${index}] in ${configPath} must have a string, number or boolean "value".`,
+      );
+    }
+    return { id: option.id, value: option.value as string | number | boolean };
+  });
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
