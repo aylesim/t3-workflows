@@ -52,6 +52,7 @@ import {
   readCiConfig,
   retryCheck,
 } from "./pr-delivery/engine-ci.ts";
+import { resolveWorkflowModels } from "./models/config.ts";
 
 const { workflow, step, agent, invoke, sleep, title, tags, subject, store } = T3;
 
@@ -76,7 +77,9 @@ const Payload = Schema.Struct({
   project: Schema.String,
   repository: Schema.String,
   pullRequest: Schema.Number,
-  models: Schema.Struct({ correction: Model, diagnosis: Schema.optional(Model) }),
+  models: Schema.optional(
+    Schema.Struct({ correction: Schema.optional(Model), diagnosis: Schema.optional(Model) }),
+  ),
   objective: Schema.optional(Schema.String),
   acceptanceCriteria: Schema.optional(Schema.Array(Schema.String)),
   issues: Schema.optional(
@@ -1347,6 +1350,16 @@ const prepareWorkflow = workflow(
     yield* tags(["pr-prepare"]);
     yield* subject(prUrl(payload.repository, payload.pullRequest));
 
+    const resolved = yield* step("models", {
+      returns: Schema.Struct({ correction: Model, diagnosis: Model }),
+    }, Effect.try({
+      try: () => resolveWorkflowModels({
+        workflow: "pr-prepare",
+        overrides: payload.models,
+      }),
+      catch: (error) => String(error),
+    }));
+
     const lock = yield* step("lock", { returns: LockResultSchema }, lockStep(payload, run.id, plan.leaseMinutes));
     if (!lock.acquired) {
       return makeResult(payload, "blocked", {
@@ -1537,10 +1550,8 @@ const prepareWorkflow = workflow(
       if (!skill.path) skillsSeen.push({ requested: skill.requested, resolved: null, loading: "unavailable", evidence: "SKILL.md not found" });
     }
     const models = [
-      { role: "correction", instanceId: payload.models.correction.instanceId, model: payload.models.correction.model, used: false },
-      ...(payload.models.diagnosis
-        ? [{ role: "diagnosis", instanceId: payload.models.diagnosis.instanceId, model: payload.models.diagnosis.model, used: false }]
-        : []),
+      { role: "correction", instanceId: resolved.correction.instanceId, model: resolved.correction.model, used: false },
+      { role: "diagnosis", instanceId: resolved.diagnosis.instanceId, model: resolved.diagnosis.model, used: false },
     ];
 
     const preMerge = () => ({
@@ -1814,10 +1825,10 @@ const prepareWorkflow = workflow(
           returns: Schema.Struct({ nowMs: Schema.Number }),
         }, Effect.sync(() => ({ nowMs: Date.now() })));
         const cooling = cooldownUntil ? Date.parse(cooldownUntil) > clockNow.nowMs : false;
-        if (payload.models.diagnosis && !cooling) {
+        if (!cooling) {
           const diagnosis = yield* agent.try(`diagnose-${round}`, {
             project: worktree.path,
-            model: payload.models.diagnosis,
+            model: resolved.diagnosis,
             interactionMode: "plan",
             runtimeMode: plan.runtimeMode,
             timeout: plan.agentTimeout,
@@ -1838,7 +1849,7 @@ const prepareWorkflow = workflow(
             }),
           });
           if (diagnosis.outcome === "failed") {
-            availabilityFailures.push({ role: "diagnosis", model: payload.models.diagnosis.model, reason: diagnosis.reason });
+            availabilityFailures.push({ role: "diagnosis", model: resolved.diagnosis.model, reason: diagnosis.reason });
             escalations.push({ round, kind: "diagnosis", available: false, detail: diagnosis.reason });
             cooldownUntil = new Date(clockNow.nowMs + plan.cooldownMinutes * 60_000).toISOString();
             yield* step(`cooldown-${round}`, { returns: OkSchema }, recordStateStep(payload, {
@@ -1847,7 +1858,7 @@ const prepareWorkflow = workflow(
               gptCooldownUntil: cooldownUntil,
               availabilityFailure: {
                 role: "diagnosis",
-                model: payload.models.diagnosis.model,
+                model: resolved.diagnosis.model,
                 reason: diagnosis.reason,
                 at: new Date(clockNow.nowMs).toISOString(),
               },
@@ -1869,8 +1880,8 @@ const prepareWorkflow = workflow(
               kind: "correction",
               agent: null,
               diagnosis: {
-                instanceId: payload.models.diagnosis.instanceId,
-                model: payload.models.diagnosis.model,
+                instanceId: resolved.diagnosis.instanceId,
+                model: resolved.diagnosis.model,
                 threadId: diagnosis.thread?.threadId ?? "",
                 rootCause: diagnosis.value.rootCause,
                 recommendation: diagnosis.value.recommendation,
@@ -1900,9 +1911,9 @@ const prepareWorkflow = workflow(
         } else {
           escalations.push({
             round,
-            kind: payload.models.diagnosis ? "diagnosis" : "deepseek-reconsideration",
+            kind: "diagnosis",
             available: false,
-            detail: payload.models.diagnosis ? `cooling down until ${cooldownUntil}` : "no diagnosis model configured",
+            detail: `cooling down until ${cooldownUntil}`,
           });
           episodeDiagnosed = true;
           reconsider = true;
@@ -1915,7 +1926,7 @@ const prepareWorkflow = workflow(
 
       const correction = yield* agent.try(`correct-${round}`, {
         project: worktree.path,
-        model: payload.models.correction,
+        model: resolved.correction,
         runtimeMode: plan.runtimeMode,
         timeout: plan.agentTimeout,
         title: `PR #${payload.pullRequest}: correction ${round + 1}`,
@@ -1939,7 +1950,7 @@ const prepareWorkflow = workflow(
         }),
       });
       if (correction.outcome === "failed") {
-        availabilityFailures.push({ role: "correction", model: payload.models.correction.model, reason: correction.reason });
+        availabilityFailures.push({ role: "correction", model: resolved.correction.model, reason: correction.reason });
         return blocked([`correction-model-unavailable: ${correction.reason}`]);
       }
       models[0] = { ...models[0], used: true };
@@ -1966,8 +1977,8 @@ const prepareWorkflow = workflow(
         kind: "correction" as const,
         agent: {
           role: "correction" as const,
-          instanceId: payload.models.correction.instanceId,
-          model: payload.models.correction.model,
+          instanceId: resolved.correction.instanceId,
+          model: resolved.correction.model,
           threadId: correction.thread?.threadId ?? "",
           hypothesis: correction.value.hypothesis,
           changes: correction.value.changes,
@@ -1978,8 +1989,8 @@ const prepareWorkflow = workflow(
         },
         diagnosis: pendingDiagnosis
           ? {
-              instanceId: payload.models.diagnosis?.instanceId ?? "unknown",
-              model: payload.models.diagnosis?.model ?? "unknown",
+              instanceId: resolved.diagnosis.instanceId,
+              model: resolved.diagnosis.model,
               threadId: "",
               rootCause: pendingDiagnosis.rootCause,
               recommendation: pendingDiagnosis.recommendation,

@@ -10,12 +10,15 @@
 //     --key "codebase-analysis/my-question"
 //
 // `project` is a registered T3 project id or the absolute folder of one.
-// Model selection is data, not workflow logic: override either model with
-// `models.explore` / `models.analyze` ({ instanceId, model, options? }).
+// Model selection is data, not workflow logic: `explore` uses the shared
+// primary profile, `analyze` uses the shared strong profile, and either can be
+// overridden per run with `models.explore` / `models.analyze`.
 //
 // Both agents run with interactionMode "plan" and are told to stay read-only.
 // Their results are structured, so the analyze step receives facts rather than
 // a transcript, and the final report is checked against a schema.
+
+import { resolveWorkflowModels } from "./models/config.ts";
 
 const { workflow, step, agent, title, tags } = T3;
 
@@ -90,19 +93,6 @@ const Report = Schema.Struct({
   assessment: Assessment,
 });
 
-// Defaults for this machine. Override them per run through the payload.
-const DEFAULT_MODELS = {
-  explore: {
-    instanceId: "opencode",
-    model: "opencode-go/deepseek-v4.1-flash",
-  },
-  analyze: {
-    instanceId: "codex",
-    model: "gpt-6.1-sol",
-    options: [{ id: "reasoningEffort", value: "high" }],
-  },
-};
-
 const READ_ONLY =
   "Work in read-only mode. Do not create, edit, move or delete any file, and do not run commands that change the repository. Search and read only.";
 
@@ -117,9 +107,19 @@ export default workflow(
     yield* title(`Analyze: ${payload.question}`);
     yield* tags(["codebase-analysis"]);
 
+    const models = yield* step("models", {
+      returns: Schema.Struct({ explore: Model, analyze: Model }),
+    }, Effect.try({
+      try: () => resolveWorkflowModels({
+        workflow: "codebase-analysis",
+        overrides: payload.models,
+      }),
+      catch: (error) => String(error),
+    }));
+
     const exploration = yield* agent("explore", {
       project: payload.project,
-      model: payload.models?.explore ?? DEFAULT_MODELS.explore,
+      model: models.explore,
       interactionMode: "plan",
       timeout: "20 minutes",
       title: `Explore: ${payload.question}`,
@@ -150,7 +150,7 @@ export default workflow(
 
     const assessment = yield* agent("analyze", {
       project: payload.project,
-      model: payload.models?.analyze ?? DEFAULT_MODELS.analyze,
+      model: models.analyze,
       interactionMode: "plan",
       timeout: "20 minutes",
       title: `Analyze: ${payload.question}`,

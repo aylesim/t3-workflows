@@ -34,17 +34,6 @@ missing, pending, skipped, neutral or stale evidence as success.
   "worktree": "/absolute/path/to/isolated/worktree",
   "repository": "owner/repo",
   "pullRequest": 123,
-  "models": {
-    "correction": {
-      "instanceId": "opencode",
-      "model": "opencode-go/deepseek-v4.1-flash"
-    },
-    "diagnosis": {
-      "instanceId": "codex",
-      "model": "gpt-6.1-sol",
-      "options": [{ "id": "reasoningEffort", "value": "high" }]
-    }
-  },
   "objective": "What this PR must achieve",
   "acceptanceCriteria": ["The caller's acceptance decision"],
   "issues": [{ "url": "https://github.com/owner/repo/issues/42", "completes": true }],
@@ -78,14 +67,14 @@ missing, pending, skipped, neutral or stale evidence as success.
 }
 ```
 
-Required: `project`, `repository`, `pullRequest`, `models.correction`.
+Required: `project`, `repository`, `pullRequest`.
 
 | Field | Meaning |
 | --- | --- |
 | `project` | Registered T3 project or main repository folder. The workflow resolves the main worktree from it. |
 | `worktree` | Optional existing isolated worktree to adopt. It must be clean, on the PR head branch (or detached at the exact head), and at the PR head. Without it, a detached worktree is created at `<main-worktree>-pr-<number>`; an existing path is never overwritten. |
-| `models.correction` | Fresh-session coding model. Required; there is no default model id in the workflow. |
-| `models.diagnosis` | Optional specialist model. When absent or unavailable, the workflow continues with DeepSeek. |
+| `models.correction` | Optional per-run override for the fresh-session coding model. Defaults to the shared `primary` profile. |
+| `models.diagnosis` | Optional per-run override for the specialist model. Defaults to the shared `strong` profile. If the configured model is unavailable, the workflow records the failure and does not substitute another provider. |
 | `verification.require` | Explicit check identities that must execute and pass, regardless of provider, for example `["ci/circleci: check", "test"]`. When omitted, every observed check is authoritative. Any observed failure blocks, even if GitHub does not mark it required. |
 | `verification.providers` | Optional filter: `github-actions`, `circleci`, `github-status`, `other`. |
 | `verification.includeMergeRef` | Accept GitHub Actions checks on the synthetic PR merge commit when its second parent is the PR head and its base is current. Default `true`. |
@@ -145,10 +134,10 @@ Required: `project`, `repository`, `pullRequest`, `models.correction`.
 9. **Classify.** Compare test identities when reliable logs exist, otherwise check-level evidence.
    Partial test resolution is progress; unexecuted tests are not resolved; a lint failure that
    prevents tests cannot resolve prior test failures.
-10. **Escalate once per stagnation episode.** If `models.diagnosis` is configured, a fresh read-only
-    session runs `diagnosing-bugs`; its recommendation goes to the next DeepSeek session. If it is
-    unavailable, the failure is persisted with a configurable cooldown and DeepSeek continues with a
-    reconsideration brief.
+10. **Escalate once per stagnation episode.** The `diagnosis` role (the shared `strong` profile by
+    default) runs a fresh read-only session with `diagnosing-bugs`; its recommendation goes to the
+    next primary session. If it is unavailable, the failure is persisted with a configurable cooldown
+    and the primary profile continues with a reconsideration brief.
 11. **Verify merge eligibility.** Exact head, authoritative CI execution, required checks,
     protection/review policy, draft state, conflicts, mergeability, merge state, approvals for the
     current commit, accepted documentation obligations and closing references.
@@ -188,7 +177,7 @@ pr-delivery/locks/<owner>/<repo>#<number>
 
 Version 3 deliberately reuses the v2 memory namespace so existing attempt history remains
 readable; new observation fields are optional when decoding. The state record holds consecutive stagnation, the episode-diagnosed flag, the last verified
-observation, the remembered worktree, persisted availability failures and the GPT cooldown. The PR
+observation, the remembered worktree, persisted availability failures and the diagnosis cooldown. The PR
 lock is a separate, version-independent key so a future workflow version cannot acquire a
 conflicting lock. Version 1's final state and run result are preserved in
 `archive/pr-delivery-v1-history.json`, not in the live namespace. Attempt records hold:
@@ -293,7 +282,7 @@ Remote branch deletion happens only through the authorized merge (`--delete-bran
 ```sh
 # prepare only
 t3 workflow start pr-prepare \
-  --input '{"project":"/abs/project","worktree":"/abs/worktree","repository":"owner/repo","pullRequest":123,"models":{"correction":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"}}}' \
+  --input '{"project":"/abs/project","worktree":"/abs/worktree","repository":"owner/repo","pullRequest":123}' \
   --key "pr-prepare/owner-repo-123-20261128"
 
 # merge independently, using the verified head from preparation
@@ -303,7 +292,7 @@ t3 workflow start pr-merge \
 
 # full delivery
 t3 workflow start pr-delivery \
-  --input '{"project":"/abs/project","worktree":"/abs/worktree","repository":"owner/repo","pullRequest":123,"models":{"correction":{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash"}}}' \
+  --input '{"project":"/abs/project","worktree":"/abs/worktree","repository":"owner/repo","pullRequest":123}' \
   --key "pr-delivery/owner-repo-123-20261128"
 ```
 

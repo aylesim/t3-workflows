@@ -14,6 +14,7 @@ import {
   type Outcome,
 } from "./assess-v7.ts";
 import { gatherContext } from "./context-v7.ts";
+import { resolveWorkflowModels } from "../models/config.ts";
 
 const { workflow, step, agent, title, tags, subject, runs } = T3;
 
@@ -55,10 +56,12 @@ const Payload = Schema.Struct({
   repository: Schema.String,
   issue: Schema.Number,
   baseBranch: Schema.optional(Schema.String),
-  models: Schema.Struct({
-    assessment: Model,
-    stronger: Schema.optional(Model),
-  }),
+  models: Schema.optional(
+    Schema.Struct({
+      assessment: Schema.optional(Model),
+      stronger: Schema.optional(Model),
+    }),
+  ),
   labels: Schema.optional(LabelMapping),
   docs: Schema.optional(DocsConventions),
   maxLinkedIssues: Schema.optional(Schema.Number),
@@ -499,6 +502,16 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
     yield* tags(["issue-assess"]);
     yield* subject(`https://github.com/${payload.repository}/issues/${payload.issue}`);
 
+    const resolved = yield* step("models", {
+      returns: Schema.Struct({ assessment: Model, stronger: Model }),
+    }, Effect.try({
+      try: () => resolveWorkflowModels({
+        workflow: "issue-assess",
+        overrides: payload.models,
+      }),
+      catch: (error) => String(error),
+    }));
+
     const clock = yield* step("clock", { returns: Schema.Struct({ assessedAt: Schema.String }) }, Effect.sync(() => ({
       assessedAt: new Date().toISOString(),
     })));
@@ -581,20 +594,18 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
     const models = [
       {
         role: "assessment",
-        instanceId: payload.models.assessment.instanceId,
-        model: payload.models.assessment.model,
+        instanceId: resolved.assessment.instanceId,
+        model: resolved.assessment.model,
         used: false,
         available: true,
       },
-      ...(payload.models.stronger
-        ? [{
-            role: "stronger",
-            instanceId: payload.models.stronger.instanceId,
-            model: payload.models.stronger.model,
-            used: false,
-            available: true,
-          }]
-        : []),
+      {
+        role: "stronger",
+        instanceId: resolved.stronger.instanceId,
+        model: resolved.stronger.model,
+        used: false,
+        available: true,
+      },
     ];
     const limitations: string[] = [];
     let assessment: any = null;
@@ -609,7 +620,7 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
       const assessStart = yield* step("assess-clock", { returns: Schema.Struct({ nowMs: Schema.Number }) }, Effect.sync(() => ({ nowMs: Date.now() })));
       const scored = yield* agent.try("assess", {
         project: payload.project,
-        model: payload.models.assessment,
+        model: resolved.assessment,
         interactionMode: "plan",
         runtimeMode: payload.agent?.runtimeMode ?? "full-access",
         timeout: `${explorationMinutes} minutes`,
@@ -664,15 +675,14 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
         }
 
         const needsStronger =
-          payload.models.stronger &&
           (assessment.confidence === "low" ||
             assessment.requirements.contradictions.length > 0 ||
             assessment.relevance.status === "unclear" ||
             assessment.granularity.size === "oversized");
-        if (needsStronger && payload.models.stronger) {
+        if (needsStronger) {
           const stronger = yield* agent.try("stronger", {
             project: payload.project,
-            model: payload.models.stronger,
+            model: resolved.stronger,
             interactionMode: "plan",
             runtimeMode: payload.agent?.runtimeMode ?? "full-access",
             timeout: `${explorationMinutes} minutes`,

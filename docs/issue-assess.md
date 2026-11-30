@@ -19,17 +19,6 @@ repository, and never writes to GitHub issues, labels, branches or pull requests
   "repository": "owner/repo",
   "issue": 42,
   "baseBranch": "main",
-  "models": {
-    "assessment": {
-      "instanceId": "opencode",
-      "model": "opencode-go/deepseek-v4.1-flash"
-    },
-    "stronger": {
-      "instanceId": "opencode",
-      "model": "openai/gpt-6.2-sol",
-      "options": [{ "id": "reasoningEffort", "value": "high" }]
-    }
-  },
   "labels": {
     "needsTriage": ["needs-triage"],
     "needsInfo": ["needs-info"],
@@ -60,7 +49,17 @@ repository, and never writes to GitHub issues, labels, branches or pull requests
 }
 ```
 
-Required: `project`, `repository`, `issue`, `models.assessment`. Everything else is optional.
+Required: `project`, `repository`, `issue`. Everything else is optional.
+
+## Models
+
+`assessment` resolves the shared `primary` profile and `stronger` resolves the shared `strong`
+profile from `~/.config/t3-workflows/models.json`. A per-run `models.assessment` or
+`models.stronger` object overrides the corresponding role for that run; a `workflows.issue-assess`
+entry in the config file overrides it for every run. Precedence is invocation override, workflow
+configuration, then shared profile. There is no fallback: a missing profile, unknown workflow or
+role in the config file, or malformed model fails the journaled `models` step before any agent runs.
+See the [model configuration](../README.md#model-configuration) section for the file format.
 
 `requirements.acceptanceHeadings` **adds** headings to a built-in multilingual list (English,
 Italian, Spanish, French, German, Portuguese and Dutch variants). Matching is language-independent:
@@ -87,10 +86,11 @@ capped at `medium`; unresolved uncertainty is never replaced by a guessed conclu
    repository conventions. Sources are capped in count and characters.
 4. **Route labels deterministically** — Wayfinder and wontfix exclusion, needs-triage, needs-info,
    ready-for-human; missing labels route to needs-triage, never to ready.
-5. **Assess with DeepSeek** — only for ready/ready-for-agent issues, in a fresh `plan` session.
+5. **Assess with the primary profile** — only for ready/ready-for-agent issues, in a fresh `plan`
+   session.
    The agent receives the original requirements, extracted candidates, selected sources and observed
    facts, and must return criterion-level completion evidence plus structured decomposition slices.
-6. **Optional stronger review** — only when the first assessment has low confidence, unresolved
+6. **Strong-profile review** — only when the first assessment has low confidence, unresolved
    contradictions, unclear relevance or oversized granularity. A disagreement on the recommended
    outcome makes the result inconclusive.
 7. **Derive typed dimensions and outcome** — pure code separates relevance, requirements,

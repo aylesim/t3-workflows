@@ -41,6 +41,7 @@ import {
   verifyRelationships,
 } from "./issue-decompose/github-v2.ts";
 import { assessWorkflowV8 } from "./issue-assess/definition.ts";
+import { resolveWorkflowModels } from "./models/config.ts";
 
 const { workflow, step, agent, invoke, title, tags, subject, runs, store } = T3;
 
@@ -60,13 +61,6 @@ const Model = Schema.Struct({
     ),
   ),
 });
-
-const DEEPSEEK = { instanceId: "opencode", model: "opencode-go/deepseek-v4.1-flash" };
-const GPT_SOL_HIGH = {
-  instanceId: "opencode",
-  model: "openai/gpt-6.2-sol",
-  options: [{ id: "reasoningEffort", value: "high" }],
-};
 
 const LabelMapping = Schema.Struct({
   needsTriage: Schema.optional(Schema.Array(Schema.String)),
@@ -961,6 +955,16 @@ export default workflow(
     yield* tags(["issue-decompose"]);
     yield* subject(`https://github.com/${payload.repository}/issues/${payload.issue}`);
 
+    const resolved = yield* step("models", {
+      returns: Schema.Struct({ decomposition: Model, assessment: Model, stronger: Model }),
+    }, Effect.try({
+      try: () => resolveWorkflowModels({
+        workflow: "issue-decompose",
+        overrides: payload.models,
+      }),
+      catch: (error) => String(error),
+    }));
+
     const clock = yield* step(
       "clock",
       { returns: Schema.Struct({ assessedAt: Schema.String }) },
@@ -996,17 +1000,15 @@ export default workflow(
     const maxRevisionAttempts = numberInRange(payload.decomposition?.maxRevisionAttempts, 2, 0, 2);
     const timeoutMinutes = numberInRange(payload.decomposition?.timeoutMinutes, 20, 1, 40);
     const exploreToolCalls = numberInRange(payload.decomposition?.exploreToolCalls, 60, 1, 200);
-    const decompositionModel = payload.models?.decomposition ?? DEEPSEEK;
-    const assessmentModel = payload.models?.assessment ?? decompositionModel;
-    const strongerModel = payload.models?.stronger;
+    const decompositionModel = resolved.decomposition;
+    const assessmentModel = resolved.assessment;
+    const strongerModel = resolved.stronger;
     const runtimeMode = payload.agent?.runtimeMode ?? "full-access";
 
     const models = [
       { role: "decomposition", instanceId: decompositionModel.instanceId, model: decompositionModel.model, used: false, available: true },
       { role: "assessment", instanceId: assessmentModel.instanceId, model: assessmentModel.model, used: false, available: true },
-      ...(strongerModel
-        ? [{ role: "stronger", instanceId: strongerModel.instanceId, model: strongerModel.model, used: false, available: true }]
-        : []),
+      { role: "stronger", instanceId: strongerModel.instanceId, model: strongerModel.model, used: false, available: true },
     ];
     const limitations: string[] = [];
     const conflicts: string[] = [];
@@ -1165,7 +1167,7 @@ export default workflow(
           repository: payload.repository,
           issue: payload.issue,
           baseBranch: payload.baseBranch,
-          models: { assessment: assessmentModel, ...(strongerModel ? { stronger: strongerModel } : {}) },
+          models: { assessment: assessmentModel, stronger: strongerModel },
           labels: payload.labels,
           docs: payload.docs,
           requirements: payload.requirements,
@@ -1329,13 +1331,12 @@ export default workflow(
     // Optional independent review. It is advisory: only deterministic failures block.
     let review: any = null;
     const reviewTriggered =
-      Boolean(strongerModel) &&
-      (validation.warnings.length > 0 ||
-        plan.confidence === "low" ||
-        plan.slices.length >= 6 ||
-        criteriaSelection.basis !== "extracted" ||
-        !validation.ok);
-    if (strongerModel && reviewTriggered) {
+      validation.warnings.length > 0 ||
+      plan.confidence === "low" ||
+      plan.slices.length >= 6 ||
+      criteriaSelection.basis !== "extracted" ||
+      !validation.ok;
+    if (reviewTriggered) {
       const reviewed = yield* agent.try("stronger-review", {
         project: payload.project,
         model: strongerModel,

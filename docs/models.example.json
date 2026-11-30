@@ -1,0 +1,19 @@
+{
+  "profiles": {
+    "primary": {
+      "instanceId": "opencode",
+      "model": "provider/your-primary-model"
+    },
+    "strong": {
+      "instanceId": "opencode",
+      "model": "provider/your-strong-model",
+      "options": [
+        {
+          "id": "reasoningEffort",
+          "value": "medium"
+        }
+      ]
+    }
+  },
+  "workflows": {}
+}
