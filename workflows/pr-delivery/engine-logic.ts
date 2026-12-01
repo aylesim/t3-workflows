@@ -95,6 +95,24 @@ export interface ClassificationResult {
 }
 
 const ANSI = /\u001b\[[0-9;]*m/g;
+/**
+ * CI logs prefix every line with `<job>\t<step>\t<timestamp>Z `. Stripping that
+ * makes the Node/TAP lines the parser looks for appear at the start of a line
+ * again; without it an indented `not ok` is invisible and a real failing test
+ * is misreported as an undiscovered one.
+ */
+export function stripLogPrefix(input: string): string {
+  return input
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(ANSI, "")
+        .replace(/^[^\t]*\t[^\t]*\t\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, "")
+        .replace(/^\s*\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""),
+    )
+    .join("\n");
+}
+
 const ISO_TIME = /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?/g;
 const CLOCK = /\b\d+(?:\.\d+)?\s?(?:ms|s|m|sec|secs|seconds|minutes)\b/g;
 const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g;
@@ -336,6 +354,8 @@ export interface MergeFacts {
   documentationAccepted: boolean;
   closingRefsRequired: boolean;
   closingRefsPresent: boolean;
+  /** Implementation phase recorded in the PR body, when issue-implement owns it. */
+  implementationPhase?: string | null;
 }
 
 /**
@@ -372,6 +392,11 @@ export function mergeBlockers(facts: MergeFacts): string[] {
   }
   if (facts.closingRefsRequired && !facts.closingRefsPresent) {
     blockers.push("closing-reference-missing");
+  }
+  // A PR owned by an in-flight issue-implement execution is never eligible,
+  // even if someone cleared the draft flag by hand.
+  if (facts.implementationPhase && facts.implementationPhase !== "ready") {
+    blockers.push(`implementation-incomplete:${facts.implementationPhase}`);
   }
   return [...new Set(blockers)];
 }
@@ -470,7 +495,7 @@ export function extractFailures(
   ids: CircleCiIds = {},
   limit = 8,
 ): FailureEvidence[] {
-  const text = redactSecrets(output).replace(ANSI, "");
+  const text = redactSecrets(stripLogPrefix(output));
   const evidence: FailureEvidence[] = [];
   const seen = new Set<string>();
   for (const line of text.split(/\r?\n/)) {
@@ -519,7 +544,7 @@ const TEST_FILE = /((?:^|\/)[\w./-]+\.(?:test|spec)\.(?:[cm]?[jt]sx?|mjs))$/;
 
 /** Parse Node/TAP-style tests from a log without inventing execution. */
 export function extractTests(check: string, output: string): { tests: TestRecord[]; complete: boolean } {
-  const text = redactSecrets(output).replace(ANSI, "");
+  const text = redactSecrets(stripLogPrefix(output));
   const tests = new Map<string, TestRecord>();
   let file: string | undefined;
   for (const line of text.split(/\r?\n/)) {
