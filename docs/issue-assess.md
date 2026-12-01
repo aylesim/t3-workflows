@@ -231,7 +231,7 @@ The readiness correction was validated read-only on `aylesim/issue-implement-pro
 [#11](https://github.com/aylesim/issue-implement-probe/issues/11) at base
 `7d56f7165eadf86cc8409053ce19c5fed2f95da1` on 2026-12-01. The issue asks for a new `truncateText`
 helper with eight explicit acceptance criteria; the helper is absent from `src/`. Run
-`a73140d760607fa855fe4311db673d05` executed `issue-assess@9` in 38s (34s assessment, six reported
+`d82d70e8576966474ccabf6ca3bb9d56` executed `issue-assess@9` in 60s (50s assessment, four reported
 tool calls) with the primary profile `commandcode/deepseek/deepseek-v4.1-flash`, one attempt, no
 strong review and no limitations. It extracted all eight criteria, confirmed relevance `necessary`,
 completion `unverified`, requirements `sufficient`, no open PR or dependency, and returned `ready`

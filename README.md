@@ -852,7 +852,7 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   earlier DeepSeek assessment of #343 produced `already-implemented`; that result motivated the
   criterion-level completion and authorization policy in version 7. The readiness correction was
   validated on `aylesim/issue-implement-probe` issue #11 at `7d56f71`: run
-  `a73140d760607fa855fe4311db673d05` executed `issue-assess@9` in 38s with six reported tool calls,
+  `d82d70e8576966474ccabf6ca3bb9d56` executed `issue-assess@9` in 60s with four reported tool calls,
   verified all eight criteria as `unverified`, kept requirements `sufficient`, and returned `ready`
   with high confidence. Two earlier runs on the same fixture exposed unrelated-PR matching and
   optional-question handling, both fixed and covered by deterministic tests.
