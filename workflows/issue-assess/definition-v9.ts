@@ -430,6 +430,7 @@ function assessmentBrief(input: {
     "",
     "## Required assessment",
     "Assess relevance, requirements, dependencies, granularity and verification feasibility. Use concrete repository evidence and cite paths or source references.",
+    "Set requirements.sufficient to true only when implementation can proceed without a human product decision. Put a blocking ambiguity or missing decision in requirements.ambiguities or requirements.missingDecisions and set sufficient to false; put optional, non-blocking questions in unresolvedQuestions instead. A non-empty detail list does not override an explicit sufficient summary, so keep the summary honest.",
     "Do not declare the issue implemented merely because related code or tests exist. Do not invent product requirements or override accepted decisions. Distinguish observed facts from judgments.",
     "A ready recommendation must mean one fresh inexpensive coding session can implement, test and review a coherent vertical slice.",
     "If decomposition is recommended, give structured slices with sequencing but do not create sub-issues.",

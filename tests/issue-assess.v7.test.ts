@@ -345,6 +345,36 @@ test("a clear new feature is ready even though completion is unverified", () => 
   assert.equal(result.decided.outcome, "ready");
 });
 
+test("optional questions do not block a sufficiently specified new feature", () => {
+  const clear = assessment({
+    requirements: {
+      sufficient: true,
+      acceptanceCriteria: [],
+      ambiguities: ["Optional: a future barrel could re-export the helper."],
+      contradictions: [],
+      missingDecisions: ["None blocking. Only optional scope questions remain."],
+    },
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  const result = currentOutcome(clear);
+  assert.equal(result.dimensions.requirements.status, "sufficient");
+  assert.equal(result.decided.outcome, "ready");
+});
+
+test("a missing sufficiency summary keeps listed ambiguities conservative", () => {
+  const unclear = assessment({
+    requirements: {
+      sufficient: undefined,
+      acceptanceCriteria: [],
+      ambiguities: ["The issue does not say whether drafts are shared or private."],
+      contradictions: [],
+      missingDecisions: [],
+    },
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  assert.equal(currentOutcome(unclear).decided.outcome, "needs-info");
+});
+
 test("genuine requirement ambiguity still needs information", () => {
   const ambiguous = assessment({
     requirements: {
@@ -537,7 +567,7 @@ test("an oversized new feature still routes to decomposition", () => {
 test("missing human decisions and authorization keep their protections", () => {
   const decision = assessment({
     requirements: {
-      sufficient: true,
+      sufficient: false,
       acceptanceCriteria: [],
       ambiguities: [],
       contradictions: [],

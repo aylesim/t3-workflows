@@ -272,12 +272,24 @@ export function deriveDimensions(input: {
     : a?.relevance?.status === "superseded" ? "superseded"
     : a?.relevance?.status === "unclear" ? "uncertain" : "necessary";
   const contradictory = (a?.requirements?.contradictions?.length ?? 0) > 0;
-  const humanDecision = (a?.requirements?.missingDecisions?.length ?? 0) > 0 || input.routing.outcome === "requires-human";
+  // `requirements.sufficient` is the agent's summary of whether implementation
+  // can proceed. The detail arrays may legitimately contain optional or
+  // non-blocking notes; only treat them as gates when the summary does not say
+  // the requirements are sufficient. Missing detail (undefined) stays
+  // conservative.
+  const sufficient = a?.requirements?.sufficient;
+  const humanDecision =
+    input.routing.outcome === "requires-human" ||
+    (sufficient !== true && (a?.requirements?.missingDecisions?.length ?? 0) > 0);
   const completionAttention =
     input.completionOverall === "partial" ||
     input.completionOverall === "contradicted" ||
     (a?.completion?.criteria ?? []).some((criterion: any) => criterion.authorization === "missing");
-  const ambiguous = (a?.requirements?.ambiguities?.length ?? 0) > 0 || completionAttention || input.requirementsExtraction !== "complete";
+  const ambiguous =
+    input.requirementsExtraction !== "complete" ||
+    sufficient === false ||
+    (sufficient !== true && (a?.requirements?.ambiguities?.length ?? 0) > 0) ||
+    completionAttention;
   const requirementsStatus = contradictory ? "contradictory" : humanDecision ? "requires-human-decision" : ambiguous ? "ambiguous" : "sufficient";
   const size = a?.granularity?.size === "small" ? "appropriate" : a?.granularity?.size === "medium" ? "appropriate" : a?.granularity?.size === "large" ? "large" : a?.granularity?.size === "oversized" ? "oversized" : "appropriate";
   const decompositionRecommended = Boolean(a?.granularity?.decompositionRecommended);

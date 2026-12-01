@@ -841,7 +841,7 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   No active, paused or awaiting-recovery workflow existed when the bodies changed, so no run's models
   were altered.
 - **`codebase-analysis`:** a full primary → strong → report run completed with a schema-valid result.
-- **`issue-assess`:** 43 deterministic tests pass (14 for version 1, 29 for versions 7-9). Live
+- **`issue-assess`:** 45 deterministic tests pass (14 for version 1, 31 for versions 7-9). Live
   read-only runs routed #166 (Wayfinder) to `not-implementation-issue`, #355 to `requires-human`,
   #141 to `needs-info` and #151 to `needs-triage`. Version 7 was validated on #343 and #143:
   #343 returned `assessment-inconclusive` at high confidence in 182s (17 reported tool calls) because
