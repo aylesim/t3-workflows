@@ -12,7 +12,8 @@ repository, and never writes to GitHub issues, labels, branches or pull requests
 - Version 9 re-export at a fresh module path: `workflows/issue-assess/definition-v9.ts`
 - Pure routing, extraction, dimensions and outcome logic: `workflows/issue-assess/assess-v9.ts`
   (`assess-v7.ts` re-exports it for the existing version-1/7 tests and imports)
-- Read-only context gathering: `workflows/issue-assess/context-v7.ts`
+- Read-only context gathering: `workflows/issue-assess/context-v9.ts`
+  (`context-v7.ts` re-exports it for the existing imports)
 - Tests: `tests/issue-assess.v7.test.ts` (version 1 logic keeps `tests/issue-assess.test.ts`)
 
 ## Inputs
@@ -232,12 +233,13 @@ The readiness correction was validated read-only on `aylesim/issue-implement-pro
 [#11](https://github.com/aylesim/issue-implement-probe/issues/11) at base
 `7d56f7165eadf86cc8409053ce19c5fed2f95da1` on 2026-12-01. The issue asks for a new `truncateText`
 helper with eight explicit acceptance criteria; the helper is absent from `src/`. Run
-`d82d70e8576966474ccabf6ca3bb9d56` executed `issue-assess@9` in 60s (50s assessment, four reported
+`147554246390aab0294be02a6d9881b9` executed `issue-assess@9` in 42s (38s assessment, five reported
 tool calls) with the primary profile `commandcode/deepseek/deepseek-v4.1-flash`, one attempt, no
-strong review and no limitations. It extracted all eight criteria, confirmed relevance `necessary`,
-completion `unverified`, requirements `sufficient`, no open PR or dependency, and returned `ready`
-with high confidence. The same result satisfies `issue-implement`'s eligibility gate
-(`eligible: true`, no blockers) without fabricated completion evidence.
+strong review and no limitations. It extracted all eight original criteria, recorded ten
+criterion-level rows (all `unverified`), confirmed relevance `necessary`, completion `unverified`,
+requirements `sufficient`, no open PR or dependency, and returned `ready` with high confidence. The
+same result satisfies `issue-implement`'s eligibility gate (`eligible: true`, no blockers) without
+fabricated completion evidence.
 
 Two earlier runs against the same fixture exposed defects that the deterministic tests now cover.
 Run `da7e21b8b3be49df1a14926609ae287b` returned `already-in-progress` because GitHub's fuzzy `#11`
