@@ -263,20 +263,21 @@ OpenCode, 20-minute timeout and 80 advisory tool calls:
 
 ## Composition
 
-Version 8 is the same body as version 7 with two changes: active runs of `issue-assess` and
-`issue-decompose` no longer count as an implementation run covering the issue, and the readiness
-rules treat an honestly unverified completion as compatible with `ready` when the requirements are
-sufficient and the feature is absent. Without the first change, `issue-decompose` invoking
-`issue-assess` on the same issue would receive a false `already-in-progress` result from its own
-parent run. Version 7 keeps the previous readiness rule (`unverified` completion → `needs-info`),
-the original treatment of every listed ambiguity or missing decision as blocking, and the original
-criterion-level completion normalization, so every stored journal replays its original decision.
+Version 8 keeps version 7's structure but applies the corrected readiness contract: an honestly
+unverified completion is compatible with `ready` when the requirements are sufficient and the
+feature is absent, the `requirements.sufficient` summary governs the detail lists, and a pull
+request covers the issue only when it names it. Version 8 also ignores active runs of
+`issue-assess` and `issue-decompose`, so a decomposition can invoke it without a false
+`already-in-progress` result from its own parent run. Version 7 keeps the previous readiness rule
+(`unverified` completion → `needs-info`), the original treatment of every listed ambiguity or
+missing decision as blocking, and the original criterion-level completion normalization through
+explicit legacy options, so every stored journal replays its original decision.
 
-Version 9 shares the corrected body with version 8 and is the canonical current definition. It
-exists at a new module path because the T3 loader caches imported helpers: a running server can
-load version 9 without a restart, while a server that already loaded the pre-correction version 8
-keeps that journal until it restarts. `issue-implement` continues to invoke version 8, so both
-versions use the same corrected body.
+Version 9 shares version 8's corrected body and is the canonical current definition. It exists at
+a new module path because the T3 loader caches imported helpers: a running server can load version
+9 without a restart, while a server that already loaded the pre-correction version 8 keeps that
+journal until it restarts. `issue-implement` continues to invoke version 8, so both versions use
+the same corrected body.
 
 ## Limitations
 
