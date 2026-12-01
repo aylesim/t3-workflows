@@ -458,8 +458,8 @@ workflows/                    T3 workflow definitions (loaded by T3)
   issue-assess-v9.ts          read-only issue readiness assessment (current v9)
   issue-assess-v8.ts          corrected v8 entry retained for issue-implement
   issue-assess/
-    definition-v9.ts          shared v8/v9 body and schemas
-    definition.ts             v7/v8 registration using the shared body
+    definition.ts             shared v8/v9 body, schemas and v7/v8 registration
+    definition-v9.ts          fresh-path re-export used by the v9 entry
     assess-v9.ts              pure routing, extraction, dimensions and outcome logic
     assess-v7.ts              compatibility re-export of the pure logic
     context-v9.ts             read-only GitHub/docs context gathering

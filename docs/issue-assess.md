@@ -7,8 +7,9 @@ repository, and never writes to GitHub issues, labels, branches or pull requests
 - Definition: `workflows/issue-assess-v9.ts`, version 9 (versions 7 and 8 are retained; version 7
   keeps its original readiness rule for stored journals, version 8 is the corrected body invoked by
   `issue-implement`; versions 1 and 2 are also retained)
-- Shared body for versions 8 and 9: `workflows/issue-assess/definition-v9.ts`
-- Compatibility registration for versions 7 and 8: `workflows/issue-assess/definition.ts`
+- Shared body and schemas, with registration for versions 7 and 8:
+  `workflows/issue-assess/definition.ts`
+- Version 9 re-export at a fresh module path: `workflows/issue-assess/definition-v9.ts`
 - Pure routing, extraction, dimensions and outcome logic: `workflows/issue-assess/assess-v9.ts`
   (`assess-v7.ts` re-exports it for the existing version-1/7 tests and imports)
 - Read-only context gathering: `workflows/issue-assess/context-v7.ts`
@@ -273,11 +274,12 @@ request covers the issue only when it names it. Version 8 also ignores active ru
 missing decision as blocking, and the original criterion-level completion normalization through
 explicit legacy options, so every stored journal replays its original decision.
 
-Version 9 shares version 8's corrected body and is the canonical current definition. It exists at
-a new module path because the T3 loader caches imported helpers: a running server can load version
-9 without a restart, while a server that already loaded the pre-correction version 8 keeps that
-journal until it restarts. `issue-implement` continues to invoke version 8, so both versions use
-the same corrected body.
+Version 9 shares version 8's corrected body and is the canonical current definition. It has its
+own entry path so the loader registers a new `(name, version)` without redefining version 8.
+Because the body module is shared, a server process that already cached the pre-correction
+definition still needs a restart before it sees the corrected body; the live validation used a
+fresh server process. `issue-implement` continues to invoke version 8, so both versions use the
+same corrected body.
 
 ## Limitations
 
