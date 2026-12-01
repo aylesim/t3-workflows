@@ -980,12 +980,14 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   been exercised through a live successful merge.
 - **Correction loop:** exercised by deterministic tests but not yet by a live failing PR with an
   agent-produced correction. Do not treat it as production-validated until that run exists.
-- **`issue-implement` v1 (2026-12-01):** 83 deterministic tests cover eligibility, the cheap
+- **`issue-implement` v1 (2026-12-01):** 101 deterministic tests cover eligibility, the cheap
   pre-gate, assessment freshness, decomposed-parent exclusion, native blockers, ownership
   reservation, plan validation and bounded revision, architectural signals, every escalation trigger
-  and budget, all RED verdicts, test-only diffing, progress versus stagnation, removed and skipped
-  tests, final coverage fails-closed behavior, change-authorization handling, exact-commit CI reuse,
-  the PR phase marker and merge-gate isolation, and the commit/recovery Git boundaries.
+  and budget, all RED verdicts including setup failures, test-only diffing, progress versus
+  stagnation, removed and skipped tests, semantic test review, stale-evidence invalidation, final
+  coverage fails-closed behavior, change-authorization handling, exact-commit CI reuse, the PR phase
+  marker and merge-gate isolation, the commit/recovery Git boundaries, and a source-level guard that
+  every helper the definition calls is imported.
 
   Live validation used the disposable `aylesim/issue-implement-probe` repository (a three-file
   JavaScript library with GitHub Actions running `node --test`). Evidence:
@@ -1034,6 +1036,26 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   already-passing handling and escalation behaviour are supported by run `b2c94a57a3ab22e2f91a60a509fc52ad`
   and the delivered commits**, but the `ready` outcome of `8ae307b2a8b5312aec7ac57aca2374c1` was
   produced by a branch that had lost its earlier TDD commits.
+- **Corrected-build end-to-end validation (2026-12-01, run `60b72ed7f89aea80899cf21c5dda67fb`):** a
+  fresh issue on a clean baseline (`aylesim/issue-implement-probe#6`, permalink generation, five
+  acceptance criteria over a new module) reached `ready` with PR #10. Five behavioral groups; three
+  produced real RED→GREEN cycles (`g1`, `g3`, `g4`) and two were legitimately `already-passing`
+  (`g2`, `g5`, each recorded with a read-only investigation rather than a manufactured cycle). Every
+  recorded RED and GREEN commit is an ancestor of the delivered head `3f2ee801bc`, CI ran on each
+  exact SHA (RED failing, GREEN passing), and 23 CI executions were observed. All model usage was
+  `primary`; **zero** escalations and **zero** availability failures. The remediation commit
+  strengthened the two weakest tests and fixed a real source defect (`new Date(null)` returning the
+  epoch instead of throwing); verification recorded both as `strengthened` with concrete
+  justifications and no weakening.
+  The same campaign also exercised recovery live: run `72d9d9ed49b9418447a62a89dc0ba73b` was started
+  with five `verified` group records whose worktree and branch had been deleted. `verify-heads`
+  returned no reachable commits and all five groups were reset to `pending` with an explicit note, so
+  the run replayed instead of reporting ready.
+  This campaign is also what exposed the remaining defects: `validateReplan` was called but never
+  imported and paused the first run to reach replanning; a RED test that failed with
+  `Cannot find module` was accepted as `expected-failure` although its assertion never ran; and
+  semantic test review did not exist, so an assertion removed while the test name stayed could have
+  passed. All three are fixed and covered.
 
 - **Two runtime facts established during `issue-implement` development:** `Schema.Struct` has no
   `.extend`, so a step's return schema must be declared in full; and an in-place body edit was not
