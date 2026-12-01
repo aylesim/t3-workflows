@@ -293,6 +293,29 @@ installed `app.asar`, in addition to the official authoring skill:
 - **A v2 schema can be changed after its runs end, but not while one is unfinished.** Completed v2
   runs do not prevent editing the same `(name, version)`; an active one does.
 
+### Verified while building `issue-implement` (2026-12-01)
+
+- **`Schema.Struct` has no `.extend`.** A step's return schema that starts from another struct must
+  be declared in full; `OsSchema.extend({...})` fails at runtime with
+  `OsSchema.extend is not a function` and pauses the run.
+- **An in-place edit of a definition body is not loaded by the running server.** A run started after
+  copying the corrected file still reported the old failure until the server was restarted. Copying
+  the folder is not enough; the `~/.t3/workflows` watcher must observe the change, or the server must
+  restart. This confirms the reload caveat recorded above.
+- **`agent` results are journaled per step, so a partial real run is diagnostic.** A run that stopped
+  at `verification-unavailable` still returned the assessment, plan, validated/rejected plan revision
+  and group records, which is enough to prove the deterministic gates fired.
+- **A child workflow invoked with a payload field it does not declare is silently dropped.** The
+  `ignoreRuns` field had to be added to `issue-assess`'s payload schema before the parent's exclusion
+  reached the child; the workflow then correctly returned `needs-info` instead of
+  `already-in-progress`.
+- **`gh pr create` needs a branch with commits ahead of base.** A draft PR must be created only after
+  the first commit; `issue-implement` creates it lazily at the first RED push.
+- **Provider availability is reported per project.** An agent can fail with
+  `Provider instance "opencode" is disabled for project …` even when the provider is enabled
+  globally; `isAvailabilityFailure` classifies it correctly, but a fresh T3 home without the user's
+  provider settings reproduces it.
+
 ### Provider-neutral checks in the `pr-delivery` family (2026-11-28)
 
 - GitHub check runs expose `app.slug` (`github-actions`, `circleci`) and `details_url`; commit
