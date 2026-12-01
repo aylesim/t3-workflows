@@ -73,6 +73,27 @@ export interface IssueFacts {
   body: string;
 }
 
+export interface PullRequestReference {
+  title?: string | null;
+  body?: string | null;
+  closingIssuesReferences?: Array<{ number?: number }>;
+}
+
+/**
+ * GitHub's search for `#<issue>` is fuzzy and can return unrelated pull
+ * requests. A PR only covers an issue when it names that exact issue in its
+ * title/body or GitHub records it as a closing reference. Without this check an
+ * unrelated open PR turns every other issue in the repository into
+ * already-in-progress.
+ */
+export function pullRequestReferencesIssue(pr: PullRequestReference, issueNumber: number): boolean {
+  if ((pr.closingIssuesReferences ?? []).some((reference) => Number(reference?.number) === issueNumber)) {
+    return true;
+  }
+  const exact = new RegExp(`(^|[^0-9])#${issueNumber}(?![0-9])`);
+  return exact.test(pr.title ?? "") || exact.test(pr.body ?? "");
+}
+
 export interface LabelRouting {
   routing: Routing;
   wayfinderLabels: string[];

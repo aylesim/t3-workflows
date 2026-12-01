@@ -7,6 +7,7 @@ import {
   explorationExhausted,
   extractRequirements,
   outcomeFromDimensions,
+  pullRequestReferencesIssue,
   type AssessmentDimensions,
 } from "../workflows/issue-assess/assess-v7.ts";
 
@@ -273,6 +274,32 @@ test("exploration budget exhaustion is reported from available metrics", () => {
   );
   assert.equal(
     explorationExhausted({ toolCallsReported: 5, advisoryToolCalls: 40, elapsedMs: 1000, timeoutMinutes: 8, stoppedReason: "sufficient" }),
+    false,
+  );
+});
+
+test("only pull requests that name the issue cover it", () => {
+  const unrelated = {
+    title: "Add permalink generation for posts",
+    body: "Implements #6.\n\nWorkflow: issue-implement run 60b72ed7f89aea80899cf21c5dda67fb",
+    closingIssuesReferences: [],
+  };
+  assert.equal(pullRequestReferencesIssue(unrelated, 11), false);
+
+  assert.equal(
+    pullRequestReferencesIssue({ title: "Fix #11", body: "", closingIssuesReferences: [] }, 11),
+    true,
+  );
+  assert.equal(
+    pullRequestReferencesIssue({ title: "", body: "Closes #11.", closingIssuesReferences: [] }, 11),
+    true,
+  );
+  assert.equal(
+    pullRequestReferencesIssue({ title: "", body: "", closingIssuesReferences: [{ number: 11 }] }, 11),
+    true,
+  );
+  assert.equal(
+    pullRequestReferencesIssue({ title: "", body: "See #111 for context.", closingIssuesReferences: [] }, 11),
     false,
   );
 });

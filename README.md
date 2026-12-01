@@ -462,7 +462,8 @@ workflows/                    T3 workflow definitions (loaded by T3)
     definition.ts             v7/v8 registration using the shared body
     assess-v9.ts              pure routing, extraction, dimensions and outcome logic
     assess-v7.ts              compatibility re-export of the pure logic
-    context-v7.ts             read-only GitHub/docs context gathering
+    context-v9.ts             read-only GitHub/docs context gathering
+    context-v7.ts             compatibility re-export of the context gathering
   issue-decompose.ts          oversized issue -> native GitHub sub-issues
   issue-decompose/
     decompose-core-v2.ts      semantic coverage, dependency, label and publication logic
@@ -840,7 +841,7 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   No active, paused or awaiting-recovery workflow existed when the bodies changed, so no run's models
   were altered.
 - **`codebase-analysis`:** a full primary → strong → report run completed with a schema-valid result.
-- **`issue-assess`:** 42 deterministic tests pass (14 for version 1, 28 for version 7/8). Live
+- **`issue-assess`:** 43 deterministic tests pass (14 for version 1, 29 for versions 7-9). Live
   read-only runs routed #166 (Wayfinder) to `not-implementation-issue`, #355 to `requires-human`,
   #141 to `needs-info` and #151 to `needs-triage`. Version 7 was validated on #343 and #143:
   #343 returned `assessment-inconclusive` at high confidence in 182s (17 reported tool calls) because

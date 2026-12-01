@@ -191,6 +191,10 @@ Precedence, after deterministic exclusion and triage routing:
 An `unverified` completion is not itself a step in this list. It is the honest state of a feature
 that does not exist yet and may still be `ready` when every other condition is satisfied.
 
+A pull request covers the issue only when its title or body names that exact issue number, or GitHub
+records it as a closing reference. GitHub's `#<number>` search is fuzzy and can return unrelated
+pull requests; an unrelated open PR is not an `already-in-progress` result.
+
 Deterministic routing wins over agent judgment for Wayfinder/wontfix, needs-triage, needs-info,
 ready-for-human, open PRs, active runs and explicit open dependencies. Missing labels are not proof
 of readiness.
