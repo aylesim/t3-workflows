@@ -22,7 +22,7 @@ import {
 } from "../models/config.ts";
 import { agentWithFallback } from "../models/agent.ts";
 
-const { workflow, step, agent, title, tags, subject, runs } = T3;
+const { step, agent, title, tags, subject, runs } = T3;
 
 const Model = modelSchema();
 const ModelEntry = modelEntrySchema();
@@ -906,10 +906,6 @@ function makeFailure(payload: any, message: string, assessedAt: string): any {
   };
 }
 
-export const assessWorkflowV9 = workflow(
-  "issue-assess",
-  { version: 9, payload: Payload, returns: ResultSchema },
-  bodyFor(true, "current"),
-);
-
-export default assessWorkflowV9;
+// This module holds only the shared body and schemas. The workflow definitions
+// live in the entry files so importing the body from the v8 compatibility
+// entry cannot register version 9 a second time.
