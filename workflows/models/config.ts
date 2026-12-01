@@ -72,6 +72,13 @@ export const WORKFLOW_ROLES: Record<string, Record<string, string>> = {
     assessment: "primary",
     stronger: "strong",
   },
+  "issue-implement": {
+    planning: "primary",
+    tests: "primary",
+    implementation: "primary",
+    verification: "primary",
+    diagnosis: "strong",
+  },
   "pr-prepare": {
     correction: "primary",
     diagnosis: "strong",
