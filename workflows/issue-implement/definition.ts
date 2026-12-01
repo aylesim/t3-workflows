@@ -25,6 +25,7 @@ import { attemptDiff, git, prDiff } from "../pr-delivery/engine-git.ts";
 import { emptyAuthority, observe, retryCheck } from "../pr-delivery/engine-ci.ts";
 import {
   failureId,
+  lockDecision,
   prLockKey,
   type Classification,
   type Observation,
@@ -43,6 +44,7 @@ import {
   escalationDecision,
   implementationEligibility,
   isTestPath,
+  missingGroupEvidence,
   numberInRange,
   stateKey,
   testIntegritySignals,
@@ -1551,11 +1553,11 @@ function leaseStep(input: {
     const now = Date.now();
     const at = new Date(now).toISOString();
     const leaseUntil = new Date(now + input.leaseMinutes * 60_000).toISOString();
-    const decide = (existing: any, runId: string) => {
-      if (!existing) return "acquired";
-      if (existing.runId === runId) return "renew";
-      return Date.parse(existing.leaseUntil) > now ? "held" : "expired-manual";
-    };
+    // The lease rule is shared with pr-delivery: one definition of when a lease
+    // is held, renewed or expired means the two workflows cannot disagree about
+    // ownership.
+    const decide = (existing: any, runId: string) =>
+      lockDecision(existing ?? null, runId, now).decision;
 
     const issueEntry = store.entry(
       `issue/${normalizeRepo(input.payload.repository)}#${input.payload.issue}/lease`,
@@ -2182,6 +2184,30 @@ export default workflow(
       );
     }
 
+    // Recorded group evidence is only valid on the branch that earned it. Prove
+    // every recorded RED and GREEN commit is reachable from this worktree's HEAD
+    // before trusting a group as verified; otherwise a recreated worktree would
+    // carry "verified" records for commits it does not contain.
+    const recordedHeads = stateMatches
+      ? [...new Set(
+          (previousState?.groups ?? []).flatMap((group) =>
+            [group.redHead, group.greenHead].filter((head): head is string => Boolean(head)),
+          ),
+        )]
+      : [];
+    const presentHeads: string[] = recordedHeads.length > 0
+      ? (yield* step("verify-heads", {
+          returns: Schema.Struct({ present: Schema.Array(Schema.String) }),
+        }, io(async () => {
+          const present: string[] = [];
+          for (const head of recordedHeads) {
+            const reachable = await git(workspace.worktree, ["merge-base", "--is-ancestor", head, "HEAD"]);
+            if (reachable.ok) present.push(head);
+          }
+          return { present };
+        }))).present
+      : [];
+
     const registration = previousState?.projectRegistered
       ? { registered: true, detail: "already registered" }
       : yield* step("register-project", { returns: RegistrationSchema }, io(() =>
@@ -2538,6 +2564,23 @@ export default workflow(
         notes: previous?.notes ?? [],
       };
     });
+
+    // A resumed run whose recorded commits are not reachable replays those
+    // groups from scratch instead of inheriting "verified" state that this
+    // branch does not contain.
+    const evidence = missingGroupEvidence({ groups: groupRecords, presentHeads });
+    if (evidence.staleGroups.length > 0) {
+      for (const group of groupRecords) {
+        if (!evidence.staleGroups.includes(group.id)) continue;
+        group.status = "pending";
+        group.redHead = null;
+        group.redVerdict = null;
+        group.redEvidence = null;
+        group.greenHead = null;
+        group.greenState = null;
+        group.notes = [...group.notes, "Recorded commits were not present on this branch; the group is replayed."];
+      }
+    }
 
     const stateOf = (status: string, verification: FinalVerification | null) => () => ({
       version: 1,
@@ -3375,6 +3418,7 @@ export default workflow(
             redTestsComplete: Boolean(redObservation?.testsComplete),
             greenTestsComplete: observation.testsComplete,
             changedTestFiles: diff.files.filter(isTestPath),
+            redTestFiles: group.testFiles,
             documentedReason:
               (implementationValue.testAdjustments ?? [])
                 .filter((entry: any) => entry.justified)

@@ -15,6 +15,7 @@ import {
   escalationDecision,
   implementationEligibility,
   isTestPath,
+  missingGroupEvidence,
   numberInRange,
   stateKey,
   testIntegritySignals,
@@ -37,6 +38,7 @@ import {
   withPrMarker,
 } from "../workflows/issue-implement/ownership.ts";
 import { issueLeaseKey } from "../workflows/issue-implement/plan-core.ts";
+import { issueLeaseKey as decomposerIssueLeaseKey } from "../workflows/issue-decompose/decompose-core-v2.ts";
 import { attemptDiff } from "../workflows/pr-delivery/engine-git.ts";
 import { mergeBlockers, type MergeFacts } from "../workflows/pr-delivery/engine-logic.ts";
 import { commitAndPush } from "../workflows/issue-implement/workspace.ts";
@@ -1319,4 +1321,109 @@ test("the merge gate blocks an implementation PR that is not ready", () => {
   }
   assert.deepEqual(mergeBlockers({ ...baseMergeFacts, implementationPhase: "ready" }), []);
   assert.deepEqual(mergeBlockers(baseMergeFacts), [], "an unmarked PR keeps the previous behavior");
+});
+
+// ---------------------------------------------------------------------------
+// Resumed evidence: recorded commits must exist on the branch.
+// ---------------------------------------------------------------------------
+
+test("verified group state is discarded when its commits are absent from the branch", () => {
+  // Observed in live run 8ae307b2: the worktree was recreated from base while
+  // the state still said two groups were verified, so final verification ran
+  // against a branch that did not contain them and remediation rewrote the
+  // whole implementation as one non-TDD commit.
+  const groups = [
+    { id: "reject-non-string", status: "verified", redHead: "d7328d1", greenHead: "5b6cf06" },
+    { id: "preserve-slug", status: "already-passing", redHead: "ca786a3", greenHead: "ca786a3" },
+  ];
+  const all = missingGroupEvidence({
+    groups,
+    presentHeads: ["d7328d1", "5b6cf06", "ca786a3"],
+  });
+  assert.deepEqual(all.staleGroups, []);
+  assert.deepEqual(all.missing, []);
+
+  const recreatedWorktree = missingGroupEvidence({ groups, presentHeads: [] });
+  assert.deepEqual(recreatedWorktree.staleGroups.sort(), ["preserve-slug", "reject-non-string"]);
+  assert.equal(
+    recreatedWorktree.missing.length,
+    4,
+    "each group reports every recorded head it lost: two for the tracer group, two for the already-passing one",
+  );
+
+  const partiallyPresent = missingGroupEvidence({ groups, presentHeads: ["d7328d1", "5b6cf06"] });
+  assert.deepEqual(partiallyPresent.staleGroups, ["preserve-slug"]);
+});
+
+test("a group marked verified without any recorded commit cannot be trusted", () => {
+  const report = missingGroupEvidence({
+    groups: [{ id: "ghost", status: "verified", redHead: null, greenHead: null }],
+    presentHeads: ["abc"],
+  });
+  assert.deepEqual(report.staleGroups, ["ghost"]);
+  assert.ok(report.missing.includes("ghost:no-recorded-head"));
+});
+
+test("pending and failed groups are never treated as stale evidence", () => {
+  const report = missingGroupEvidence({
+    groups: [
+      { id: "a", status: "pending", redHead: null, greenHead: null },
+      { id: "b", status: "failed", redHead: "x", greenHead: null },
+    ],
+    presentHeads: [],
+  });
+  assert.deepEqual(report.staleGroups, []);
+});
+
+test("a resumed group with no test baseline cannot be silently verified", () => {
+  // A resumed run may reach GREEN without the RED observation in memory. If the
+  // implementation then touches a test file the RED stage recorded, the workflow
+  // cannot prove the tests survived, so it must not treat silence as integrity.
+  const report = testIntegritySignals({
+    redTests: [],
+    greenTests: [],
+    redTestsComplete: false,
+    greenTestsComplete: false,
+    changedTestFiles: ["tests/auth.test.ts"],
+    redTestFiles: ["tests/auth.test.ts"],
+    documentedReason: null,
+  });
+  assert.equal(report.blocking, true);
+  assert.ok(report.signals.includes("test-baseline-lost:tests/auth.test.ts"));
+});
+
+test("a resumed group that leaves its recorded tests untouched is not blocked", () => {
+  const report = testIntegritySignals({
+    redTests: [],
+    greenTests: [],
+    redTestsComplete: false,
+    greenTestsComplete: false,
+    changedTestFiles: ["src/auth.ts"],
+    redTestFiles: ["tests/auth.test.ts"],
+    documentedReason: null,
+  });
+  assert.equal(report.blocking, false);
+  assert.deepEqual(report.signals, []);
+});
+
+test("a documented reason still permits an intentional rewrite of a recorded test file", () => {
+  const report = testIntegritySignals({
+    redTests: [],
+    greenTests: [],
+    redTestsComplete: false,
+    greenTestsComplete: false,
+    changedTestFiles: ["tests/auth.test.ts"],
+    redTestFiles: ["tests/auth.test.ts"],
+    documentedReason: "The RED test asserted an internal helper that the accepted design removes.",
+  });
+  assert.equal(report.blocking, false);
+  assert.ok(report.signals.includes("test-baseline-lost:tests/auth.test.ts"));
+});
+
+test("the issue lease is the same key issue-decompose uses", () => {
+  // Two definitions of this key could normalize the repository differently and
+  // let two workflows believe they own the same issue.
+  assert.equal(issueLeaseKey("owner/repo", 42), decomposerIssueLeaseKey("owner/repo", 42));
+  assert.equal(issueLeaseKey("Owner/Repo.git", 42), "issue/owner/repo#42/lease");
+  assert.equal(issueLeaseKey("Owner/Repo.git", 42), decomposerIssueLeaseKey("owner/repo", 42));
 });

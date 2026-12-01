@@ -315,6 +315,16 @@ installed `app.asar`, in addition to the official authoring skill:
   `Provider instance "opencode" is disabled for project …` even when the provider is enabled
   globally; `isAvailabilityFailure` classifies it correctly, but a fresh T3 home without the user's
   provider settings reproduces it.
+- **A recreated worktree does not restore the branch.** An agent worktree created from the base
+  commit is empty of earlier commits, so durable state can say a group is verified while the branch
+  it runs on does not contain that work. `issue-implement` now proves every recorded RED and GREEN
+  commit is an ancestor of the head before trusting a group, and replays stale groups. A live run
+  delivered a "ready" pull request whose branch held one remediation commit as a result; that
+  evidence is no longer counted as a TDD cycle.
+- **Two copies of a shared key normalize differently.** `issue-decompose` and the new workflow each
+  defined `issueLeaseKey`. One stripped a trailing `.git` and the other did not, so
+  `owner/repo.git` and `owner/repo` produced different lease keys for the same issue. The key is now
+  imported from one module and normalization strips `.git` once.
 
 ### Provider-neutral checks in the `pr-delivery` family (2026-11-28)
 

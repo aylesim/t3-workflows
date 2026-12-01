@@ -994,13 +994,16 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
     `readyForReview: true`, `nextWorkflow: pr-prepare`, in 6m22s. Three model calls, all
     `commandcode/deepseek/deepseek-v4.1-flash` on the `primary` profile; **zero** escalations and
     **zero** availability failures, so an ordinary implementation completed without invoking the
-    strong profile. Three remote CI executions on GitHub Actions.
-  - **Real RED then GREEN:** group `reject-non-string-input` recorded
-    `red=expected-failure` at `d7328d1ed5` (three behavioral tests executed and failed) and
-    `green=passing` at `5b6cf06db7`. Group `preserve-plain-string-slug` recorded
-    `red=already-passing`: its tests passed immediately, so the workflow ran a read-only
-    investigation, recorded the behavior as already implemented and did **not** manufacture a RED
-    cycle.
+    strong profile. Three remote CI executions on GitHub Actions. Its delivered branch, however,
+    contained only one remediation commit: the group-level RED/GREEN evidence below comes from run
+    `b2c94a57a3ab22e2f91a60a509fc52ad`. That resume defect is now fixed and covered by tests.
+  - **Real RED then GREEN (run `b2c94a57a3ab22e2f91a60a509fc52ad`):** group
+    `reject-non-string-input` recorded `red=expected-failure` at `d7328d1ed5` (three behavioral
+    tests executed and failed: `rejects a number…`, `rejects null…`, `rejects a non-string before
+    calling any of its string methods`) and `green=passing` at `5b6cf06db7` after a four-line guard
+    was added. Group `preserve-plain-string-slug` recorded `red=already-passing` at `ca786a3`: its
+    test passed immediately, so the workflow ran a read-only investigation, recorded the behavior as
+    already implemented and did **not** manufacture a RED cycle.
   - **Produced code:** a pure `isStringValue` guard using a captured `String.prototype.valueOf`
     brand check, so rejecting a value never invokes a method on it — an implementation of criterion
     C4 that the plan did not prescribe. Delivered at `7754273d73`; PR #5 was marked ready only after
@@ -1022,7 +1025,15 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   GitHub Actions log prefixes hid executed TAP tests from the shared parser, which made a genuinely
   failing test look undiscovered. A fourth was a design flaw: the verdict treated an
   issue-mandated change as unauthorized weakening, so verification now requires an explicit
-  authorization verdict per reported change.
+  authorization verdict per reported change. A fifth was found later by reading the delivered
+  commits: run `8ae307b2a8b5312aec7ac57aca2374c1` reported `ready` while its branch contained only a
+  single remediation commit, because a resumed run reloaded `verified` group records while its
+  worktree had been recreated from the base commit. Recorded RED and GREEN commits are now proven to
+  be ancestors of the branch head before a group is trusted, and stale groups are replayed. That
+  final run therefore overstates what it demonstrated: its **plan quality, RED/GREEN classification,
+  already-passing handling and escalation behaviour are supported by run `b2c94a57a3ab22e2f91a60a509fc52ad`
+  and the delivered commits**, but the `ready` outcome of `8ae307b2a8b5312aec7ac57aca2374c1` was
+  produced by a branch that had lost its earlier TDD commits.
 
 - **Two runtime facts established during `issue-implement` development:** `Schema.Struct` has no
   `.extend`, so a step's return schema must be declared in full; and an in-place body edit was not

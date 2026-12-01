@@ -241,7 +241,10 @@ verified attempt history and any specialist diagnosis. The workflow commits and
 pushes, observes the exact commit, and classifies the result: passing, failing,
 pending, or infrastructure. Removed or skipped tests that were observed failing
 block unless the session recorded a concrete justification, and the signal is
-kept as evidence either way.
+kept as evidence either way. When a resumed group has no test-level baseline in
+memory, a change to a test file the RED stage recorded counts as a lost baseline:
+the group cannot be verified without a written reason. Absence of evidence is
+never treated as integrity.
 
 **REFACTOR.** Refactoring happens inside the GREEN change when justified
 (duplication, shallow modules, incoherent ownership, fragile coupling) and is
@@ -316,9 +319,14 @@ records, availability failures and the final verification.
 
 A run resumes when the state's `baseSha` and `issueRevision` still match the
 repository: the plan, group progress and verification evidence are reloaded and
-completed work is never regenerated. A changed base or issue revision is treated
-as a new execution: a new plan is produced and the recorded verification is not
-silently reused.
+completed work is not regenerated. **Recorded evidence is revalidated, not
+trusted**: every RED and GREEN commit a group claims must be an ancestor of the
+branch head, otherwise that group is replayed from scratch. Without that check a
+resumed run whose worktree was recreated from the base commit would carry
+verified records for code the branch does not contain, and final verification
+would pass a branch that was never built. A changed base or issue revision is
+treated as a new execution: a new plan is produced and the recorded verification
+is not silently reused.
 
 ## Final verification and handoff
 

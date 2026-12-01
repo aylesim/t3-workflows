@@ -114,7 +114,9 @@ export { DEFAULT_LABELS };
 export type LabelMapping = typeof DEFAULT_LABELS;
 
 export function normalizeRepository(repository: string): string {
-  return repository.trim().toLowerCase();
+  // A trailing .git clone URL and the bare "owner/repo" must name the same
+  // repository, or the same issue would get two different lease and state keys.
+  return repository.trim().toLowerCase().replace(/\.git$/, "");
 }
 
 /** Shared with future issue workflows; the parent issue is the unit of ownership. */

@@ -19,13 +19,15 @@ import {
 // Identity, workspace and ownership names.
 // ---------------------------------------------------------------------------
 
+/**
+ * The issue lease key is owned by issue-decompose and imported, not
+ * reimplemented: two definitions of the same key could normalize the repository
+ * differently and let two workflows believe they own the same issue.
+ */
+export { issueLeaseKey } from "../issue-decompose/decompose-core-v2.ts";
+
 export function normalizeRepository(repository: string): string {
   return repository.trim().toLowerCase().replace(/\.git$/, "");
-}
-
-/** Version-independent issue lease, shared with issue-decompose. */
-export function issueLeaseKey(repository: string, issue: number): string {
-  return `issue/${normalizeRepository(repository)}#${issue}/lease`;
 }
 
 /** Version-independent state namespace: a future version must not fork memory. */
@@ -949,6 +951,8 @@ export interface IntegrityInput {
   redTestsComplete: boolean;
   greenTestsComplete: boolean;
   changedTestFiles: string[];
+  /** Test files the RED stage recorded for this group, from durable state. */
+  redTestFiles?: string[];
   documentedReason: string | null;
 }
 
@@ -961,6 +965,12 @@ export interface IntegrityReport {
  * Mechanically verifiable test weakening. Deleting or skipping a test that was
  * observed failing is blocking unless the workflow received a concrete written
  * reason, and even then the reason is recorded as evidence rather than trust.
+ *
+ * A resumed group may have no comparable test-level baseline because its RED
+ * observation is no longer in memory. In that case a GREEN change to a file the
+ * RED stage recorded is treated as a lost baseline: the workflow cannot prove
+ * the tests survived, so it refuses to call the group verified without a
+ * written reason. Silence is never read as integrity.
  */
 export function testIntegritySignals(input: IntegrityInput): IntegrityReport {
   const signals: string[] = [];
@@ -988,9 +998,20 @@ export function testIntegritySignals(input: IntegrityInput): IntegrityReport {
     if (relevant) signals.push(`test-file-modified:${file}`);
   }
 
+  const baselineLacking = !input.redTestsComplete || !input.greenTestsComplete;
+  const recordedRedFiles = new Set((input.redTestFiles ?? []).map((file) => file.trim()).filter(Boolean));
+  const lostBaseline = baselineLacking
+    ? input.changedTestFiles.filter((file) => recordedRedFiles.has(file))
+    : [];
+
   const blocking =
-    !documented && signals.some((signal) => signal.startsWith("test-removed:") || signal.startsWith("test-skipped:"));
-  return { blocking, signals };
+    !documented &&
+    (signals.some((signal) => signal.startsWith("test-removed:") || signal.startsWith("test-skipped:")) ||
+      lostBaseline.length > 0);
+  return {
+    blocking,
+    signals: [...signals, ...lostBaseline.map((file) => `test-baseline-lost:${file}`)],
+  };
 }
 
 /**
@@ -1163,6 +1184,45 @@ export function canReuseVerification(input: {
       input.verifiedHead === input.currentHead &&
       input.verifiedState === "passing",
   );
+}
+
+/**
+ * Verified group state is only meaningful when the commits it was earned at are
+ * still part of the branch. A resumed run whose worktree was recreated from base
+ * has group records that describe work which is no longer present; trusting them
+ * would let final verification pass for an unbuilt branch and would let
+ * remediation rewrite the whole implementation as one non-TDD commit.
+ */
+export function missingGroupEvidence(input: {
+  groups: Array<{
+    id: string;
+    status: string;
+    redHead: string | null;
+    greenHead: string | null;
+  }>;
+  /** Recorded heads the caller proved are reachable from the current HEAD. */
+  presentHeads: string[];
+}): { missing: string[]; staleGroups: string[] } {
+  const present = new Set(input.presentHeads);
+  const missing: string[] = [];
+  const staleGroups: string[] = [];
+  for (const group of input.groups) {
+    if (group.status !== "verified" && group.status !== "already-passing") continue;
+    const heads = [group.greenHead, group.redHead].filter(
+      (head): head is string => Boolean(head),
+    );
+    if (heads.length === 0) {
+      staleGroups.push(group.id);
+      missing.push(`${group.id}:no-recorded-head`);
+      continue;
+    }
+    const absent = heads.filter((head) => !present.has(head));
+    if (absent.length > 0) {
+      staleGroups.push(group.id);
+      for (const head of absent) missing.push(`${group.id}:${head}`);
+    }
+  }
+  return { missing, staleGroups };
 }
 
 // ---------------------------------------------------------------------------
