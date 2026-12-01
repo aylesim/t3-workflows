@@ -345,6 +345,50 @@ test("a clear new feature is ready even though completion is unverified", () => 
   assert.equal(result.decided.outcome, "ready");
 });
 
+test("version 7 keeps its original list and completion normalization", () => {
+  const optional = assessment({
+    requirements: {
+      sufficient: true,
+      acceptanceCriteria: [],
+      ambiguities: ["Optional: a future barrel could re-export the helper."],
+      contradictions: [],
+      missingDecisions: ["None blocking. Only optional scope questions remain."],
+    },
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  assert.equal(dims(optional, { legacyRequirementLists: true }).requirements.status, "requires-human-decision");
+  const ambiguityOnly = assessment({
+    requirements: {
+      sufficient: true,
+      acceptanceCriteria: [],
+      ambiguities: ["Optional: a future barrel could re-export the helper."],
+      contradictions: [],
+      missingDecisions: [],
+    },
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  assert.equal(dims(ambiguityOnly, { legacyRequirementLists: true }).requirements.status, "ambiguous");
+
+  const partlyBuilt = assessment({
+    completion: {
+      criteria: [
+        {
+          id: "c1",
+          requirement: "the new command exists",
+          status: "partially-verified",
+          evidence: ["a stub exists"],
+          authorization: "not-needed",
+          note: "stub only",
+        },
+      ],
+      overall: "unverified",
+      authorizationEvidence: [],
+    },
+  });
+  assert.equal(effectiveCompletion(partlyBuilt, 1, { legacy: true }), "unverified");
+  assert.equal(effectiveCompletion(partlyBuilt, 1), "partial");
+});
+
 test("optional questions do not block a sufficiently specified new feature", () => {
   const clear = assessment({
     requirements: {

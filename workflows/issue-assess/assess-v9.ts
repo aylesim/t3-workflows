@@ -265,6 +265,8 @@ export function deriveDimensions(input: {
   openPullRequest: boolean;
   activeRun: boolean;
   requirementsExtraction: "complete" | "partial" | "none";
+  /** Version 7 treated any listed ambiguity or missing decision as blocking. */
+  legacyRequirementLists?: boolean;
 }): AssessmentDimensions {
   const a = input.assessment;
   const relevanceStatus = a?.relevance?.status === "already-implemented" ? "implemented"
@@ -276,20 +278,22 @@ export function deriveDimensions(input: {
   // can proceed. The detail arrays may legitimately contain optional or
   // non-blocking notes; only treat them as gates when the summary does not say
   // the requirements are sufficient. Missing detail (undefined) stays
-  // conservative.
+  // conservative. Version 7 keeps the original list-must-be-empty rule.
   const sufficient = a?.requirements?.sufficient;
-  const humanDecision =
-    input.routing.outcome === "requires-human" ||
-    (sufficient !== true && (a?.requirements?.missingDecisions?.length ?? 0) > 0);
+  const humanDecision = input.legacyRequirementLists
+    ? (a?.requirements?.missingDecisions?.length ?? 0) > 0 || input.routing.outcome === "requires-human"
+    : input.routing.outcome === "requires-human" ||
+      (sufficient !== true && (a?.requirements?.missingDecisions?.length ?? 0) > 0);
   const completionAttention =
     input.completionOverall === "partial" ||
     input.completionOverall === "contradicted" ||
     (a?.completion?.criteria ?? []).some((criterion: any) => criterion.authorization === "missing");
-  const ambiguous =
-    input.requirementsExtraction !== "complete" ||
-    sufficient === false ||
-    (sufficient !== true && (a?.requirements?.ambiguities?.length ?? 0) > 0) ||
-    completionAttention;
+  const ambiguous = input.legacyRequirementLists
+    ? (a?.requirements?.ambiguities?.length ?? 0) > 0 || completionAttention || input.requirementsExtraction !== "complete"
+    : input.requirementsExtraction !== "complete" ||
+      sufficient === false ||
+      (sufficient !== true && (a?.requirements?.ambiguities?.length ?? 0) > 0) ||
+      completionAttention;
   const requirementsStatus = contradictory ? "contradictory" : humanDecision ? "requires-human-decision" : ambiguous ? "ambiguous" : "sufficient";
   const size = a?.granularity?.size === "small" ? "appropriate" : a?.granularity?.size === "medium" ? "appropriate" : a?.granularity?.size === "large" ? "large" : a?.granularity?.size === "oversized" ? "oversized" : "appropriate";
   const decompositionRecommended = Boolean(a?.granularity?.decompositionRecommended);
@@ -332,6 +336,7 @@ export function deriveDimensions(input: {
 export function effectiveCompletion(
   assessment: any | null,
   originalCriteriaCount = 0,
+  options: { legacy?: boolean } = {},
 ): "complete" | "partial" | "unverified" | "contradicted" {
   const declared = assessment?.completion?.overall ?? "unverified";
   const criteria: any[] = assessment?.completion?.criteria ?? [];
@@ -339,6 +344,14 @@ export function effectiveCompletion(
     return "contradicted";
   }
   if (criteria.some((criterion) => criterion.authorization === "missing")) return "partial";
+  if (options.legacy) {
+    if (criteria.some((criterion) => criterion.status === "partially-verified")) {
+      return declared === "complete" ? "partial" : declared;
+    }
+    if (originalCriteriaCount > 0 && criteria.length < originalCriteriaCount) return "partial";
+    if (declared === "complete" && criteria.some((criterion) => criterion.status === "unverified")) return "partial";
+    return declared;
+  }
   // Captured evidence decides downwards. A single partially-verified criterion
   // means some work exists, so an overall claim of "unverified" cannot turn it
   // into a greenfield issue eligible for a fresh implementation.

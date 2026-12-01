@@ -640,7 +640,9 @@ export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRu
         });
         const originalCriteriaCount =
           context.requirements.status === "complete" ? context.requirements.acceptanceCriteria.length : 0;
-        const completionOverall = effectiveCompletion(assessment, originalCriteriaCount);
+        const completionOverall = effectiveCompletion(assessment, originalCriteriaCount, {
+          legacy: readinessRules === "legacy",
+        });
         dimensions = deriveDimensions({
           routing: labelRouting.routing,
           assessment,
@@ -649,6 +651,7 @@ export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRu
           openPullRequest: Boolean(openPr),
           activeRun: activeRuns.length > 0,
           requirementsExtraction: context.requirements.status,
+          legacyRequirementLists: readinessRules === "legacy",
         });
         const decided = outcomeFromDimensions(dimensions, labelRouting.routing, completionOverall, {
           allowUnverifiedNewFeature: readinessRules === "current",
@@ -734,6 +737,7 @@ export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRu
         openPullRequest: Boolean(openPr),
         activeRun: activeRuns.length > 0,
         requirementsExtraction: context.requirements.status,
+        legacyRequirementLists: readinessRules === "legacy",
       });
       if (readinessRules === "legacy") {
         const decided = outcomeFromDimensions(dimensions, labelRouting.routing, "unverified");

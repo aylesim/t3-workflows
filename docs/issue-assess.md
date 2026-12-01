@@ -227,6 +227,26 @@ agent brief forbids writes and local project checks. Live validation compares th
 
 ## Validation
 
+The readiness correction was validated read-only on `aylesim/issue-implement-probe` issue
+[#11](https://github.com/aylesim/issue-implement-probe/issues/11) at base
+`7d56f7165eadf86cc8409053ce19c5fed2f95da1` on 2026-12-01. The issue asks for a new `truncateText`
+helper with eight explicit acceptance criteria; the helper is absent from `src/`. Run
+`a73140d760607fa855fe4311db673d05` executed `issue-assess@9` in 38s (34s assessment, six reported
+tool calls) with the primary profile `commandcode/deepseek/deepseek-v4.1-flash`, one attempt, no
+strong review and no limitations. It extracted all eight criteria, confirmed relevance `necessary`,
+completion `unverified`, requirements `sufficient`, no open PR or dependency, and returned `ready`
+with high confidence. The same result satisfies `issue-implement`'s eligibility gate
+(`eligible: true`, no blockers) without fabricated completion evidence.
+
+Two earlier runs against the same fixture exposed defects that the deterministic tests now cover.
+Run `da7e21b8b3be49df1a14926609ae287b` returned `already-in-progress` because GitHub's fuzzy `#11`
+search returned the unrelated open PR #10; PRs now count only when their title/body names the exact
+issue or GitHub records a closing reference. Run `adf1a45ed8fa8f0e4d5929e2e9c4dbb1` returned
+`needs-info` because the agent listed optional scope questions in `ambiguities` and
+`missingDecisions` while declaring `requirements.sufficient: true`; the sufficiency summary is now
+authoritative for those detail lists, and the brief tells the agent to reserve blocking items for
+them.
+
 Validated read-only against `aylesim/ContextNetwork` at base `b5df2e74`, 2026-11-28, DeepSeek via
 OpenCode, 20-minute timeout and 80 advisory tool calls:
 
@@ -248,8 +268,9 @@ Version 8 is the same body as version 7 with two changes: active runs of `issue-
 rules treat an honestly unverified completion as compatible with `ready` when the requirements are
 sufficient and the feature is absent. Without the first change, `issue-decompose` invoking
 `issue-assess` on the same issue would receive a false `already-in-progress` result from its own
-parent run. Version 7 keeps the previous readiness rule (`unverified` completion → `needs-info`) so
-every stored journal replays its original decision.
+parent run. Version 7 keeps the previous readiness rule (`unverified` completion → `needs-info`),
+the original treatment of every listed ambiguity or missing decision as blocking, and the original
+criterion-level completion normalization, so every stored journal replays its original decision.
 
 Version 9 shares the corrected body with version 8 and is the canonical current definition. It
 exists at a new module path because the T3 loader caches imported helpers: a running server can

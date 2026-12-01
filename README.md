@@ -841,7 +841,7 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   No active, paused or awaiting-recovery workflow existed when the bodies changed, so no run's models
   were altered.
 - **`codebase-analysis`:** a full primary → strong → report run completed with a schema-valid result.
-- **`issue-assess`:** 45 deterministic tests pass (14 for version 1, 31 for versions 7-9). Live
+- **`issue-assess`:** 46 deterministic tests pass (14 for version 1, 32 for versions 7-9). Live
   read-only runs routed #166 (Wayfinder) to `not-implementation-issue`, #355 to `requires-human`,
   #141 to `needs-info` and #151 to `needs-triage`. Version 7 was validated on #343 and #143:
   #343 returned `assessment-inconclusive` at high confidence in 182s (17 reported tool calls) because
@@ -850,7 +850,12 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   confidence in 233s (24 tool calls) with `oversized` granularity, partial completion, contradictory
   requirements and four slices carrying dependencies, external blockers and authorization. An
   earlier DeepSeek assessment of #343 produced `already-implemented`; that result motivated the
-  criterion-level completion and authorization policy in version 7.
+  criterion-level completion and authorization policy in version 7. The readiness correction was
+  validated on `aylesim/issue-implement-probe` issue #11 at `7d56f71`: run
+  `a73140d760607fa855fe4311db673d05` executed `issue-assess@9` in 38s with six reported tool calls,
+  verified all eight criteria as `unverified`, kept requirements `sufficient`, and returned `ready`
+  with high confidence. Two earlier runs on the same fixture exposed unrelated-PR matching and
+  optional-question handling, both fixed and covered by deterministic tests.
 - **`issue-decompose` v2:** 34 deterministic tests pass, including semantic obligation coverage,
   verbatim preservation, compound/negative/security/privacy/evidence obligations, already-verified
   versus assigned work, intent markers, recovery decisions, publication replay, cycles, stale
