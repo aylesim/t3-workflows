@@ -90,7 +90,7 @@ The result is automation that can be inspected, tested and replayed like softwar
 | Workflow | Purpose | Models | Writes |
 | --- | --- | --- | --- |
 | [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation that passes structured evidence from one model to another. | primary → strong | No |
-| [`issue-assess`](workflows/issue-assess-v8.ts) | Read-only assessment of issue readiness, relevance, dependencies, granularity and criterion-level completion. | primary + strong | No |
+| [`issue-assess`](workflows/issue-assess-v9.ts) | Read-only assessment of issue readiness, relevance, dependencies, granularity and criterion-level completion. | primary + strong | No |
 | [`issue-decompose`](workflows/issue-decompose.ts) | Turn an oversized issue into validated, native GitHub sub-issues with dependency edges. | primary + strong | GitHub issues |
 | [`pr-prepare`](workflows/pr-delivery.ts) | Bring a PR to a verified, merge-ready state. Never merges. | primary + strong | Worktree only |
 | [`pr-merge`](workflows/pr-delivery.ts) | Deterministically merge a ready PR and verify the integrated commit. No model. | None | GitHub |
@@ -455,10 +455,13 @@ workflows/                    T3 workflow definitions (loaded by T3)
   models/config.ts            shared primary/strong model resolution
   models/agent.ts             bounded fallback runner and failure classification
   codebase-analysis.ts        read-only primary -> strong investigation
-  issue-assess-v8.ts          read-only issue readiness assessment (v7 and v8)
+  issue-assess-v9.ts          read-only issue readiness assessment (current v9)
+  issue-assess-v8.ts          corrected v8 entry retained for issue-implement
   issue-assess/
-    definition.ts             shared v7/v8 body and schemas
-    assess-v7.ts              pure routing, extraction, dimensions and outcome logic
+    definition-v9.ts          shared v8/v9 body and schemas
+    definition.ts             v7/v8 registration using the shared body
+    assess-v9.ts              pure routing, extraction, dimensions and outcome logic
+    assess-v7.ts              compatibility re-export of the pure logic
     context-v7.ts             read-only GitHub/docs context gathering
   issue-decompose.ts          oversized issue -> native GitHub sub-issues
   issue-decompose/
@@ -615,9 +618,12 @@ confidence, contradictory evidence or substantial architectural uncertainty.
 `requirements.acceptanceHeadings`
 adds to the built-in list, and `exploration` sets the agent timeout and advisory tool-call budget;
 elapsed time and reported tool calls are returned, and an exhausted budget caps confidence at
-medium. The result includes the assessed base SHA and issue revision so downstream workflows can
-reject stale assessments. Details, dimensions and outcome precedence are in
-[`docs/issue-assess.md`](docs/issue-assess.md).
+medium and keeps the outcome out of `ready`. Completion evidence is judged independently from
+requirement sufficiency: a clear new feature can be `ready` while its completion is honestly
+`unverified`, whereas unclear relevance, contradicted evidence, partial evidence or a claimed
+implementation without criterion-level proof are not. The result includes the assessed base SHA and
+issue revision so downstream workflows can reject stale assessments. Details, dimensions and
+outcome precedence are in [`docs/issue-assess.md`](docs/issue-assess.md).
 
 ### issue-decompose
 
@@ -834,7 +840,7 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   No active, paused or awaiting-recovery workflow existed when the bodies changed, so no run's models
   were altered.
 - **`codebase-analysis`:** a full primary → strong → report run completed with a schema-valid result.
-- **`issue-assess`:** 25 deterministic tests pass (14 for version 1, 11 for version 7). Live
+- **`issue-assess`:** 42 deterministic tests pass (14 for version 1, 28 for version 7/8). Live
   read-only runs routed #166 (Wayfinder) to `not-implementation-issue`, #355 to `requires-human`,
   #141 to `needs-info` and #151 to `needs-triage`. Version 7 was validated on #343 and #143:
   #343 returned `assessment-inconclusive` at high confidence in 182s (17 reported tool calls) because

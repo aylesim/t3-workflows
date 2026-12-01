@@ -276,3 +276,301 @@ test("exploration budget exhaustion is reported from available metrics", () => {
     false,
   );
 });
+
+// ---------------------------------------------------------------------------
+// Readiness contract: implementation evidence and requirement sufficiency are
+// independent. A new feature may be ready while its completion is honestly
+// unverified; uncertainty about the existing behaviour may not.
+// ---------------------------------------------------------------------------
+
+const currentRules = { allowUnverifiedNewFeature: true } as const;
+
+function currentOutcome(
+  input: any = assessment(),
+  options: { dims?: Record<string, any>; originalCriteriaCount?: number; explorationExhausted?: boolean } = {},
+) {
+  const dimensions = dims(input, options.dims);
+  const completion = effectiveCompletion(input, options.originalCriteriaCount ?? 0);
+  return {
+    dimensions,
+    completion,
+    decided: outcomeFromDimensions(dimensions, routing, completion, {
+      ...currentRules,
+      explorationExhausted: options.explorationExhausted ?? false,
+    }),
+  };
+}
+
+test("a clear new feature is ready even though completion is unverified", () => {
+  const clear = assessment({
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+    exploration: { toolCallsReported: 12, stoppedReason: "sufficient" },
+  });
+
+  // The legacy rule is the defect being fixed: absence of implementation
+  // evidence is not evidence that the requirements are unclear.
+  assert.equal(outcomeFromDimensions(dims(clear), routing, "unverified").outcome, "needs-info");
+
+  const result = currentOutcome(clear);
+  assert.equal(result.dimensions.relevance.status, "necessary");
+  assert.equal(result.dimensions.requirements.status, "sufficient");
+  assert.equal(result.completion, "unverified");
+  assert.equal(result.decided.outcome, "ready");
+});
+
+test("genuine requirement ambiguity still needs information", () => {
+  const ambiguous = assessment({
+    requirements: {
+      sufficient: false,
+      acceptanceCriteria: [],
+      ambiguities: ["The issue does not say whether drafts are shared or private."],
+      contradictions: [],
+      missingDecisions: [],
+    },
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  const result = currentOutcome(ambiguous);
+  assert.equal(result.dimensions.requirements.status, "ambiguous");
+  assert.equal(result.decided.outcome, "needs-info");
+});
+
+test("unclear relevance is inconclusive instead of ready", () => {
+  const unclear = assessment({
+    relevance: { status: "unclear", evidence: ["no decisive source"], rationale: "cannot tell whether the feature exists" },
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  const result = currentOutcome(unclear);
+  assert.equal(result.dimensions.relevance.status, "uncertain");
+  assert.equal(result.decided.outcome, "assessment-inconclusive");
+  assert.match(result.decided.rationale, /existing behaviour|existing behavior/i);
+});
+
+test("a claimed existing implementation without criterion evidence is not ready", () => {
+  const claimed = assessment({
+    relevance: { status: "already-implemented", evidence: ["looks present"], rationale: "probably implemented" },
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  const result = currentOutcome(claimed);
+  assert.equal(result.dimensions.relevance.status, "implemented");
+  assert.equal(result.decided.outcome, "assessment-inconclusive");
+});
+
+test("verified completion with an absent-feature relevance is inconclusive", () => {
+  const inconsistent = assessment({
+    relevance: { status: "necessary", evidence: [], rationale: "feature absent" },
+    completion: {
+      criteria: [
+        {
+          id: "c1",
+          requirement: "the requested behaviour",
+          status: "verified",
+          evidence: ["src/a.ts:10"],
+          authorization: "not-needed",
+          note: "",
+        },
+      ],
+      overall: "complete",
+      authorizationEvidence: [],
+    },
+  });
+  const result = currentOutcome(inconsistent, { originalCriteriaCount: 1 });
+  assert.equal(result.completion, "complete");
+  assert.equal(result.decided.outcome, "assessment-inconclusive");
+});
+
+test("exhausted exploration does not become ready", () => {
+  const clear = assessment({
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  const result = currentOutcome(clear, { explorationExhausted: true });
+  assert.equal(result.dimensions.requirements.status, "sufficient");
+  assert.equal(result.decided.outcome, "assessment-inconclusive");
+  assert.match(result.decided.rationale, /exploration/i);
+});
+
+test("missing requirement extraction is not sufficient merely because the feature is absent", () => {
+  const clear = assessment({
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  const result = currentOutcome(clear, { dims: { requirementsExtraction: "none" } });
+  assert.equal(result.dimensions.requirements.status, "ambiguous");
+  assert.equal(result.decided.outcome, "needs-info");
+});
+
+test("an explicit open dependency still blocks a new feature", () => {
+  const clear = assessment({
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  const result = currentOutcome(clear, { dims: { openDependency: true } });
+  assert.equal(result.dimensions.dependencies.status, "blocked");
+  assert.equal(result.decided.outcome, "blocked-dependency");
+});
+
+test("an active run or open pull request still wins over readiness", () => {
+  const clear = assessment({
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  assert.equal(currentOutcome(clear, { dims: { activeRun: true } }).decided.outcome, "already-in-progress");
+  assert.equal(currentOutcome(clear, { dims: { openPullRequest: true } }).decided.outcome, "already-in-progress");
+});
+
+test("contradicted requirements never become ready", () => {
+  const contradicted = assessment({
+    completion: { criteria: [], overall: "contradicted", authorizationEvidence: [] },
+  });
+  assert.equal(currentOutcome(contradicted).decided.outcome, "assessment-inconclusive");
+});
+
+test("genuine partial implementation keeps its distinct classification", () => {
+  const partial = assessment({
+    relevance: { status: "partially-implemented", evidence: ["some code"], rationale: "partly built" },
+    completion: { criteria: [], overall: "partial", authorizationEvidence: [] },
+  });
+  assert.equal(currentOutcome(partial).decided.outcome, "partially-implemented");
+});
+
+test("partial criterion evidence lowers an honestly unverified completion", () => {
+  const partlyBuilt = assessment({
+    completion: {
+      criteria: [
+        {
+          id: "c1",
+          requirement: "the new command exists",
+          status: "partially-verified",
+          evidence: ["a stub exists"],
+          authorization: "not-needed",
+          note: "stub only",
+        },
+      ],
+      overall: "unverified",
+      authorizationEvidence: [],
+    },
+  });
+  const result = currentOutcome(partlyBuilt, { originalCriteriaCount: 1 });
+  assert.equal(result.completion, "partial");
+  assert.equal(result.decided.outcome, "partially-implemented");
+});
+
+test("a verified criterion prevents an unverified overall claim from becoming ready", () => {
+  const mixed = assessment({
+    completion: {
+      criteria: [
+        {
+          id: "c1",
+          requirement: "first behaviour",
+          status: "verified",
+          evidence: ["src/a.ts:10"],
+          authorization: "not-needed",
+          note: "",
+        },
+        {
+          id: "c2",
+          requirement: "second behaviour",
+          status: "unverified",
+          evidence: [],
+          authorization: "not-needed",
+          note: "",
+        },
+      ],
+      overall: "unverified",
+      authorizationEvidence: [],
+    },
+  });
+  const result = currentOutcome(mixed, { originalCriteriaCount: 2 });
+  assert.equal(result.completion, "partial");
+  assert.equal(result.decided.outcome, "partially-implemented");
+});
+
+test("an oversized new feature still routes to decomposition", () => {
+  const oversized = assessment({
+    granularity: {
+      size: "oversized",
+      rationale: "four independent behaviours",
+      behaviors: [],
+      decompositionRecommended: true,
+      boundaries: [],
+      singleUnitJustification: "",
+      slices: [
+        {
+          id: "S1",
+          title: "first slice",
+          requirementsCovered: ["c1"],
+          dependencies: [],
+          externalBlockers: [],
+          humanAuthorization: [],
+          independentlyImplementable: true,
+        },
+      ],
+    },
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  assert.equal(currentOutcome(oversized).decided.outcome, "needs-decomposition");
+});
+
+test("missing human decisions and authorization keep their protections", () => {
+  const decision = assessment({
+    requirements: {
+      sufficient: true,
+      acceptanceCriteria: [],
+      ambiguities: [],
+      contradictions: [],
+      missingDecisions: ["Choose whether drafts are shared or private."],
+    },
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  assert.equal(currentOutcome(decision).decided.outcome, "needs-info");
+
+  const unauthorized = assessment({
+    completion: {
+      criteria: [
+        {
+          id: "c1",
+          requirement: "the original behaviour",
+          status: "partially-verified",
+          evidence: ["a narrower behaviour"],
+          authorization: "missing",
+          note: "narrowed without approval",
+        },
+      ],
+      overall: "complete",
+      authorizationEvidence: [],
+    },
+  });
+  const result = currentOutcome(unauthorized, { originalCriteriaCount: 1 });
+  assert.equal(result.completion, "partial");
+  assert.equal(result.decided.outcome, "partially-implemented");
+});
+
+test("fully verified existing functionality is still already-implemented", () => {
+  const done = assessment({
+    relevance: { status: "already-implemented", evidence: ["src/a.ts:10"], rationale: "delivered" },
+    completion: {
+      criteria: [
+        {
+          id: "c1",
+          requirement: "the requested behaviour",
+          status: "verified",
+          evidence: ["src/a.ts:10", "tests/a.test.ts:20"],
+          authorization: "not-needed",
+          note: "",
+        },
+      ],
+      overall: "complete",
+      authorizationEvidence: [],
+    },
+  });
+  const result = currentOutcome(done, { originalCriteriaCount: 1 });
+  assert.equal(result.completion, "complete");
+  assert.equal(result.decided.outcome, "already-implemented");
+});
+
+test("a complete claim without any criterion evidence is not verified completion", () => {
+  const emptyClaim = assessment({
+    relevance: { status: "already-implemented", evidence: ["merged PR"], rationale: "delivered" },
+    completion: { criteria: [], overall: "complete", authorizationEvidence: [] },
+  });
+  const result = currentOutcome(emptyClaim);
+  assert.notEqual(result.completion, "complete");
+  assert.notEqual(result.decided.outcome, "already-implemented");
+});
+
