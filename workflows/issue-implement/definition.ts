@@ -50,12 +50,14 @@ import {
   testIntegritySignals,
   testOnlyDiff,
   validatePlan,
+  validateReplan,
   type AgentSignal,
   type ArchitecturalChange,
   type Behavior,
   type Criterion,
   type EscalationDecision,
   type FinalVerification,
+  type TestChangeReview,
   type ImplementationPlan,
   type LabelMapping,
   type PlanValue,
@@ -392,6 +394,25 @@ const PersistedChangeSchema = Schema.Union([
 ]);
 
 /**
+ * One semantic review of a test change. Mechanically observable checks (a test
+ * removed, skipped, renamed, or its file touched) are decided in TypeScript;
+ * whether the assertion still proves the requirement is a judgment the
+ * verification agent makes and the workflow records.
+ */
+const TestChangeReviewSchema = Schema.Struct({
+  test: Schema.String,
+  change: Schema.Literals(["none", "strengthened", "weakened", "replaced", "removed", "added"]),
+  /** True only when the test still fails for a real defect in the behavior. */
+  stillFailsOnDefect: Schema.Boolean,
+  assertionPreserved: Schema.Boolean,
+  mocksBehavior: Schema.Boolean,
+  expectedValueValid: Schema.Boolean,
+  justification: Schema.String,
+  evidence: Schema.Array(Schema.String),
+});
+
+
+/**
  * The persisted verification record. Its change lists accept the earlier
  * string form so a run journaled before the authorization field existed still
  * decodes instead of pausing the workflow. `normalizePersistedVerification`
@@ -417,6 +438,8 @@ const PersistedVerificationSchema = Schema.Struct({
   documentation: Schema.Struct({ required: Schema.Boolean, updated: Schema.Boolean, note: Schema.String }),
   weakenedBehaviour: Schema.Array(PersistedChangeSchema),
   requirementChanges: Schema.Array(PersistedChangeSchema),
+  /** Optional so state written before semantic review existed still decodes. */
+  testChanges: Schema.optional(Schema.Array(TestChangeReviewSchema)),
   incomplete: Schema.Array(Schema.String),
   testsAdded: Schema.Array(Schema.String),
   note: Schema.String,
@@ -442,6 +465,7 @@ const VerificationSchema = Schema.Struct({
   documentation: Schema.Struct({ required: Schema.Boolean, updated: Schema.Boolean, note: Schema.String }),
   weakenedBehaviour: Schema.Array(ReportedChangeSchema),
   requirementChanges: Schema.Array(ReportedChangeSchema),
+  testChanges: Schema.Array(TestChangeReviewSchema),
   incomplete: Schema.Array(Schema.String),
   testsAdded: Schema.Array(Schema.String),
   note: Schema.String,
@@ -727,6 +751,18 @@ const ResultSchema = Schema.Struct({
           change: Schema.String,
           authorization: Schema.String,
           reason: Schema.String,
+        }),
+      ),
+      testChanges: Schema.Array(
+        Schema.Struct({
+          test: Schema.String,
+          change: Schema.String,
+          stillFailsOnDefect: Schema.Boolean,
+          assertionPreserved: Schema.Boolean,
+          mocksBehavior: Schema.Boolean,
+          expectedValueValid: Schema.Boolean,
+          justification: Schema.String,
+          evidence: Schema.Array(Schema.String),
         }),
       ),
       incomplete: Schema.Array(Schema.String),
@@ -1338,10 +1374,13 @@ function verificationBrief(input: {
     "- requirementChanges: report any material drift in the issue requirements or authoritative decisions made during implementation, with the same authorization verdict. Scope widening that preserves every stated criterion may be `authorized` when the issue's own wording permits it; a narrowed product promise is `unauthorized`.",
     "- Do not inflate these lists. A change the issue mandates is evidence that the work is correct, not a defect.",
     "- Documentation: state whether the change required canonical documentation and whether it was updated.",
+    "- testChanges: for EVERY test the change added or modified, return one entry. Inspect the assertion, not the test name. Set stillFailsOnDefect only if the test would fail when the required behaviour is removed or broken — a test that would still pass with the behaviour broken proves nothing. Set assertionPreserved only if the test still asserts the required behaviour rather than an internal detail or a call count. Set mocksBehavior when the test stubs out the very function, module or data it claims to verify. Set expectedValueValid only when the expected value is derived from the requirement, not copied from what the implementation currently outputs.",
+    "- A legitimate correction of a wrong test is allowed: keep all four flags true for the replacement and write the concrete justification. A modified, replaced or removed test without a justification is a defect, not a correction.",
+    "- Name the four ways a test can look green while proving nothing: an assertion deleted while the test name stays, a specific assertion replaced by a weaker one, the expected value changed to match incorrect implementation behaviour, and the behaviour itself mocked away.",
     "- List every mandatory item still missing in incomplete. An empty list means the work is complete.",
     "- Do not claim a requirement is met because a test exists, because CI is green or because the implementer said so.",
     "",
-    "Return: criteria, negativeRequirements, documentation, weakenedBehaviour, requirementChanges, incomplete, testsAdded, note.",
+    "Return: criteria, negativeRequirements, documentation, weakenedBehaviour, requirementChanges, testChanges, incomplete, testsAdded, note.",
   ]
     .filter(Boolean)
     .join("\n");
@@ -1485,10 +1524,25 @@ function normalizeVerification(value: any): FinalVerification {
             : "unknown") as "authorized" | "unauthorized" | "unknown",
           reason: String(entry?.reason ?? ""),
         };
+  const testChanges: TestChangeReview[] = (value?.testChanges ?? []).map((entry: any) => ({
+    test: String(entry?.test ?? ""),
+    change: (["none", "strengthened", "weakened", "replaced", "removed", "added"].includes(entry?.change)
+      ? entry.change
+      : "none") as TestChangeReview["change"],
+    // A missing flag is treated as unproven, never as satisfied: state written
+    // before this review existed must not pass as if it had been reviewed.
+    stillFailsOnDefect: entry?.stillFailsOnDefect === true,
+    assertionPreserved: entry?.assertionPreserved === true,
+    mocksBehavior: entry?.mocksBehavior === true,
+    expectedValueValid: entry?.expectedValueValid === true,
+    justification: String(entry?.justification ?? ""),
+    evidence: Array.isArray(entry?.evidence) ? entry.evidence.map(String) : [],
+  }));
   return {
     ...(value as FinalVerification),
     weakenedBehaviour: (value?.weakenedBehaviour ?? []).map(normalize),
     requirementChanges: (value?.requirementChanges ?? []).map(normalize),
+    testChanges,
   };
 }
 
@@ -1518,6 +1572,7 @@ function verificationOf(
     documentation: verification.documentation,
     weakenedBehaviour: verification.weakenedBehaviour,
     requirementChanges: verification.requirementChanges,
+    testChanges: verification.testChanges ?? [],
     incomplete: verification.incomplete,
     note: verification.note,
   };

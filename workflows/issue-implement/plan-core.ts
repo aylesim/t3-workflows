@@ -9,6 +9,7 @@
 import {
   classifyProgress,
   failureId,
+  looksLikeSetupFailure,
   testId,
   type Classification,
   type Observation,
@@ -891,6 +892,23 @@ export function assessRed(input: {
       };
     }
     if (intendedFailures.length > 0) {
+      // The test ran and failed — but why? A failure whose evidence is a module
+      // resolution, import or syntax error never reached the assertion, so it
+      // proves nothing about the behavior. Treat it as a setup failure and
+      // require the test to fail on its own assertion instead.
+      const setupText = observation.failures
+        .map((failure) => `${failure.message} ${failure.signature}`)
+        .join("\n");
+      if (looksLikeSetupFailure(setupText)) {
+        return {
+          ...base,
+          verdict: "invalid",
+          matchingFailures: intendedFailures.map((test) => test.id),
+          otherFailures: observation.failures.map(failureId),
+          detail:
+            "The intended test failed before its assertion ran (module resolution, import or syntax error); this is not behavioral RED evidence.",
+        };
+      }
       return {
         ...base,
         verdict: "expected-failure",
@@ -1067,6 +1085,18 @@ export interface ReportedChange {
   reason: string;
 }
 
+export interface TestChangeReview {
+  test: string;
+  change: "none" | "strengthened" | "weakened" | "replaced" | "removed" | "added";
+  /** Whether the test would still fail if the required behavior regressed. */
+  stillFailsOnDefect: boolean;
+  assertionPreserved: boolean;
+  mocksBehavior: boolean;
+  expectedValueValid: boolean;
+  justification: string;
+  evidence: string[];
+}
+
 export interface FinalVerification {
   criteria: VerificationCriterion[];
   negativeRequirements: Array<{ requirement: string; satisfied: boolean; evidence: string[] }>;
@@ -1075,6 +1105,8 @@ export interface FinalVerification {
   weakenedBehaviour: ReportedChange[];
   /** Requirement or decision drift, with its authorization. */
   requirementChanges: ReportedChange[];
+  /** Semantic review of every test the change touched. */
+  testChanges?: TestChangeReview[];
   incomplete: string[];
   testsAdded: string[];
   note: string;
@@ -1158,6 +1190,38 @@ export function coverageVerdict(input: {
   );
   if (unauthorizedBehaviour.length > 0) blockers.push("previous-behaviour-weakened");
   if (unauthorizedRequirements.length > 0) blockers.push("issue-requirements-changed");
+
+  // Semantic test integrity. The verifier inspects every test the change
+  // touched. The four flags are the part that can be judged against the
+  // requirement rather than asserted away: a test that would still pass with
+  // the behavior broken, no longer asserts what it claims, stubs out the very
+  // behavior it should observe, or hardcodes an expected value the
+  // implementation happens to produce is not verification evidence.
+  //
+  // A legitimate correction (the test itself was wrong) survives by keeping all
+  // four flags true for its replacement, and must carry a written justification
+  // that the workflow records.
+  const testChanges = input.verification.testChanges ?? [];
+  const unsound = testChanges.filter(
+    (change) =>
+      !change.stillFailsOnDefect ||
+      !change.assertionPreserved ||
+      change.mocksBehavior ||
+      !change.expectedValueValid,
+  );
+  const undocumentedModifications = testChanges.filter(
+    (change) =>
+      ["weakened", "replaced", "removed"].includes(change.change) &&
+      !String(change.justification ?? "").trim(),
+  );
+  if (unsound.length > 0) {
+    blockers.push(`test-semantics-weakened:${unsound.map((change) => change.test).join(",")}`);
+  }
+  if (undocumentedModifications.length > 0) {
+    blockers.push(
+      `test-change-unjustified:${undocumentedModifications.map((change) => change.test).join(",")}`,
+    );
+  }
   if (input.verification.incomplete.length > 0) blockers.push("mandatory-work-incomplete");
 
   const deduped = [...new Set(blockers)];

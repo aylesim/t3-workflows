@@ -49,7 +49,7 @@ Issue + optional assessment
             deterministic diff check (tests only)
             commit + push, draft PR created on first commit
             remote CI on the exact commit
-            RED verdict: expected / unexpected / undiscovered /
+            RED verdict: expected / unexpected / undiscovered / setup-failure /
                          already-passing / infrastructure / missing
       GREEN fresh primary session implements the behavior
             diff, commit + push, remote CI on the exact commit
@@ -230,10 +230,13 @@ only. The workflow then inspects the real diff: any non-test file is rejected
 unless the session declared it as test support, and the run never proceeds to
 implementation without valid RED evidence. A failing pipeline alone is not RED
 evidence; the verdict distinguishes expected failure, unrelated failure,
-undiscovered test, already-passing test, infrastructure failure and missing
-evidence. An already-passing behavior is recorded as verified, with a read-only
-investigation deciding whether the behavior exists or the test is insufficient.
-No RED cycle is manufactured.
+undiscovered test, setup failure, already-passing test, infrastructure failure
+and missing evidence. A **setup failure** is a test that failed before its
+assertion ran — a module resolution, import or syntax error — and it is rejected
+rather than accepted, because it proves nothing about the behavior. An
+already-passing behavior is recorded as verified, with a read-only investigation
+deciding whether the behavior exists or the test is insufficient. No RED cycle
+is manufactured.
 
 **GREEN.** The implementation session receives the tests it must satisfy, the
 observed RED evidence, and — from the second attempt — the actual CI failures, the
@@ -245,6 +248,17 @@ kept as evidence either way. When a resumed group has no test-level baseline in
 memory, a change to a test file the RED stage recorded counts as a lost baseline:
 the group cannot be verified without a written reason. Absence of evidence is
 never treated as integrity.
+
+Test identity is necessary but not sufficient. Removing an assertion while
+keeping the test name, replacing a specific assertion with a weaker one, changing
+an expected value to match incorrect behavior, and mocking away the behavior
+under test all leave a green, identifiable test behind. Final verification
+therefore returns one semantic review per touched test — whether it would still
+fail on the defect, whether it still asserts the requirement, whether it mocks
+the behavior it should observe, and whether its expected value came from the
+requirement — and the workflow blocks on any unsound answer or on a modified,
+replaced or removed test without a written justification. Legitimate corrections
+stay possible and are recorded with their evidence.
 
 **REFACTOR.** Refactoring happens inside the GREEN change when justified
 (duplication, shallow modules, incoherent ownership, fragile coupling) and is

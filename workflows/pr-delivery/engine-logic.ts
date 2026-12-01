@@ -434,6 +434,29 @@ export function looksInfrastructure(text: string): boolean {
   return INFRA_PATTERNS.some((pattern) => pattern.test(lower));
 }
 
+const SETUP_FAILURE_PATTERNS = [
+  /cannot find module/i,
+  /cannot find package/i,
+  /err_module_not_found/,
+  /modulenotfounderror/,
+  /no module named/,
+  /failed to resolve import/i,
+  /cannot resolve/i,
+  /syntaxerror/,
+  /unexpected token/i,
+  /is not a function: .*import/i,
+  /does not provide an export named/i,
+];
+
+/**
+ * A failure that prevented the test body from running at all. A missing module,
+ * a broken import or a syntax error is not a behavioral assertion failure: the
+ * assertion never executed, so it cannot prove anything about the behavior.
+ */
+export function looksLikeSetupFailure(text: string): boolean {
+  return SETUP_FAILURE_PATTERNS.some((pattern) => pattern.test(text));
+}
+
 export interface CircleCiIds {
   workflowId?: string;
   jobId?: string;
@@ -486,6 +509,10 @@ const CANDIDATE = [
   /●\s+(.{3,180})/,
   /^\s*FAIL\s+(.{3,180})$/i,
   /^\s*(?:Error|AssertionError|TypeError|ReferenceError|RangeError):\s*(.{3,180})$/i,
+  // Node's test runner reports a thrown setup error as `error: "<message>"`;
+  // without this the only captured failure is the generic tail, which hides
+  // whether the test body ever ran.
+  /^\s*error:\s*["'](.{3,180})["']?\s*$/i,
   /^\s*error\s+(?:TS\d+|\S+):\s*(.{3,180})$/i,
 ];
 

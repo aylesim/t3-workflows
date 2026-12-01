@@ -325,6 +325,31 @@ installed `app.asar`, in addition to the official authoring skill:
   defined `issueLeaseKey`. One stripped a trailing `.git` and the other did not, so
   `owner/repo.git` and `owner/repo` produced different lease keys for the same issue. The key is now
   imported from one module and normalization strips `.git` once.
+- **A helper called but not imported fails only when that branch runs.** `validateReplan` was called
+  in the replan step but never imported; the first run that reached replanning paused with
+  `validateReplan is not defined`. Static tests over `plan-core.ts` could not see it because the
+  definition file is never executed by `node --test`. A source-level guard in the test suite now
+  checks that every `plan-core` helper called by `definition.ts` appears in its import list.
+- **`node --test` reports a thrown setup error as `error: "<message>"`.** The failure extractor did
+  not match that shape, so the only captured failure was the generic `test failed` tail. A
+  `Cannot find module` failure was therefore indistinguishable from a real assertion failure, and a
+  test that never executed its assertion was accepted as RED evidence. The extractor now captures
+  the `error:` line, and `looksLikeSetupFailure` classifies module-resolution, import and syntax
+  errors so they cannot count as behavioral RED.
+- **A new module makes the first RED ambiguous.** A test that imports a module the issue has not
+  created yet fails with `ERR_MODULE_NOT_FOUND` before any assertion runs. That is a setup failure,
+  not RED evidence, so the workflow rejects it and the tests session must either create the module
+  shell or use a dynamic import so the assertion itself runs and fails.
+- **Step results are truncated in the CLI and the journal.** `t3 workflow show --json` and the
+  `workflow_steps.result_json` column both cap a step result at about 8000 characters, so a large
+  structured result (a verification record with per-criterion evidence) is not fully recoverable
+  from the journal. Read the durable `workflow_store` state and the final result instead.
+
+### Command timeout in a step (2026-12-01)
+
+- A `ci-wait-<label>-<n>` sleep and a subsequent CI observation step kept their own journal entries,
+  so a long RED/GREEN loop produces many `ci-*` and `sleep` steps. The names include the group id,
+  the attempt and the poll, which keeps them unique as the runtime requires.
 
 ### Provider-neutral checks in the `pr-delivery` family (2026-11-28)
 

@@ -29,6 +29,7 @@ import {
   type FinalVerification,
   type ImplementationPlan,
   type TddGroup,
+  type TestChangeReview,
 } from "../workflows/issue-implement/plan-core.ts";
 import {
   implementationDeliveryBlocker,
@@ -40,7 +41,11 @@ import {
 import { issueLeaseKey } from "../workflows/issue-implement/plan-core.ts";
 import { issueLeaseKey as decomposerIssueLeaseKey } from "../workflows/issue-decompose/decompose-core-v2.ts";
 import { attemptDiff } from "../workflows/pr-delivery/engine-git.ts";
-import { mergeBlockers, type MergeFacts } from "../workflows/pr-delivery/engine-logic.ts";
+import {
+  looksLikeSetupFailure,
+  mergeBlockers,
+  type MergeFacts,
+} from "../workflows/pr-delivery/engine-logic.ts";
 import { commitAndPush } from "../workflows/issue-implement/workspace.ts";
 import { execFileSync } from "node:child_process";
 import { mkdir } from "node:fs/promises";
@@ -1426,4 +1431,259 @@ test("the issue lease is the same key issue-decompose uses", () => {
   assert.equal(issueLeaseKey("owner/repo", 42), decomposerIssueLeaseKey("owner/repo", 42));
   assert.equal(issueLeaseKey("Owner/Repo.git", 42), "issue/owner/repo#42/lease");
   assert.equal(issueLeaseKey("Owner/Repo.git", 42), decomposerIssueLeaseKey("owner/repo", 42));
+});
+
+// ---------------------------------------------------------------------------
+// Semantic test integrity: identity checks are not enough.
+// ---------------------------------------------------------------------------
+
+function testChange(overrides: Partial<TestChangeReview> = {}): TestChangeReview {
+  return {
+    test: "tests/auth.test.ts :: rejects expired tokens",
+    change: "strengthened",
+    stillFailsOnDefect: true,
+    assertionPreserved: true,
+    mocksBehavior: false,
+    expectedValueValid: true,
+    justification: "",
+    evidence: ["tests/auth.test.ts:18-23"],
+    ...overrides,
+  };
+}
+
+const semanticCriteria: Criterion[] = [
+  { id: "C1", text: "An expired token is rejected with 401", basis: "extracted" },
+];
+
+function semanticVerification(overrides: Partial<FinalVerification> = {}): FinalVerification {
+  return {
+    criteria: [
+      {
+        id: "C1",
+        requirement: "An expired token is rejected with 401",
+        status: "verified",
+        evidence: ["src/auth.ts:12"],
+        note: "",
+      },
+    ],
+    negativeRequirements: [],
+    documentation: { required: false, updated: true, note: "" },
+    weakenedBehaviour: [],
+    requirementChanges: [],
+    testChanges: [],
+    incomplete: [],
+    testsAdded: [],
+    note: "",
+    ...overrides,
+  };
+}
+
+test("an assertion deleted while the test name stays is rejected", () => {
+  // Same test identity, no assertion left: identity-based checks pass, so this
+  // has to be caught semantically.
+  const verdict = coverageVerdict({
+    criteria: semanticCriteria,
+    verification: semanticVerification({
+      testChanges: [testChange({ change: "weakened", assertionPreserved: false })],
+    }),
+    ciReused: false,
+  });
+  assert.equal(verdict.complete, false);
+  assert.ok(verdict.blockers.some((blocker) => blocker.startsWith("test-semantics-weakened:")));
+});
+
+test("a specific assertion replaced by a weaker one is rejected", () => {
+  const verdict = coverageVerdict({
+    criteria: semanticCriteria,
+    verification: semanticVerification({
+      testChanges: [
+        testChange({
+          change: "replaced",
+          assertionPreserved: false,
+          stillFailsOnDefect: false,
+          justification: "loosened the check",
+        }),
+      ],
+    }),
+    ciReused: false,
+  });
+  assert.equal(verdict.complete, false);
+  assert.ok(verdict.blockers.some((blocker) => blocker.startsWith("test-semantics-weakened:")));
+});
+
+test("an expected value changed to match incorrect behavior is rejected", () => {
+  const verdict = coverageVerdict({
+    criteria: semanticCriteria,
+    verification: semanticVerification({
+      testChanges: [testChange({ expectedValueValid: false })],
+    }),
+    ciReused: false,
+  });
+  assert.equal(verdict.complete, false);
+  assert.ok(verdict.blockers.some((blocker) => blocker.startsWith("test-semantics-weakened:")));
+});
+
+test("mocking away the behavior under test is rejected", () => {
+  const verdict = coverageVerdict({
+    criteria: semanticCriteria,
+    verification: semanticVerification({
+      testChanges: [testChange({ mocksBehavior: true })],
+    }),
+    ciReused: false,
+  });
+  assert.equal(verdict.complete, false);
+  assert.ok(verdict.blockers.some((blocker) => blocker.startsWith("test-semantics-weakened:")));
+});
+
+test("a test that would still pass with the behavior broken proves nothing", () => {
+  const verdict = coverageVerdict({
+    criteria: semanticCriteria,
+    verification: semanticVerification({
+      testChanges: [testChange({ stillFailsOnDefect: false })],
+    }),
+    ciReused: false,
+  });
+  assert.equal(verdict.complete, false);
+});
+
+test("a legitimate correction is allowed only with a written justification", () => {
+  const justified = coverageVerdict({
+    criteria: semanticCriteria,
+    verification: semanticVerification({
+      testChanges: [
+        testChange({
+          change: "replaced",
+          justification: "The old assertion checked an internal helper removed by the accepted design.",
+        }),
+      ],
+    }),
+    ciReused: false,
+  });
+  assert.equal(justified.complete, true, justified.blockers.join("; "));
+
+  const unjustified = coverageVerdict({
+    criteria: semanticCriteria,
+    verification: semanticVerification({
+      testChanges: [testChange({ change: "weakened", justification: "" })],
+    }),
+    ciReused: false,
+  });
+  assert.equal(unjustified.complete, false);
+  assert.ok(unjustified.blockers.some((blocker) => blocker.startsWith("test-change-unjustified:")));
+});
+
+test("a sound, strengthened test does not block readiness", () => {
+  const verdict = coverageVerdict({
+    criteria: semanticCriteria,
+    verification: semanticVerification({
+      testChanges: [testChange({ change: "strengthened" }), testChange({ change: "added", test: "tests/b.test.ts" })],
+    }),
+    ciReused: true,
+  });
+  assert.equal(verdict.complete, true, verdict.blockers.join("; "));
+});
+
+// ---------------------------------------------------------------------------
+// Static wiring guard.
+// ---------------------------------------------------------------------------
+
+test("every plan-core helper the definition calls is actually imported", async () => {
+  // A missing import is invisible to `node --test` on the helpers and only
+  // fails when the workflow reaches that branch at runtime. `validateReplan`
+  // was called but never imported and paused a live run on the replan path,
+  // which no earlier execution had reached.
+  const { readFile } = await import("node:fs/promises");
+  const core = await readFile(
+    new URL("../workflows/issue-implement/plan-core.ts", import.meta.url),
+    "utf8",
+  );
+  const definition = await readFile(
+    new URL("../workflows/issue-implement/definition.ts", import.meta.url),
+    "utf8",
+  );
+  const exported = [...core.matchAll(/^export (?:async )?function ([A-Za-z0-9_]+)/gm)].map(
+    (match) => match[1],
+  );
+  assert.ok(exported.length > 10, `expected to find plan-core exports, found ${exported.length}`);
+
+  const imported = new Set(
+    [...definition.matchAll(/^\s{2}([A-Za-z0-9_]+),$/gm)].map((match) => match[1]),
+  );
+  const missing = exported.filter(
+    (name) => new RegExp(`\\b${name}\\s*\\(`).test(definition) && !imported.has(name),
+  );
+  assert.deepEqual(missing, [], `definition.ts calls plan-core helpers it does not import: ${missing.join(", ")}`);
+});
+
+// ---------------------------------------------------------------------------
+// Setup failures are not behavioral RED evidence.
+// ---------------------------------------------------------------------------
+
+test("a test that failed before its assertion ran is not RED evidence", () => {
+  // Observed live in run 65c688ef: the first RED commit failed with
+  // "Cannot find module .../src/permalink.js". The test never reached its
+  // assertion, so the step proved nothing about the behavior — but it was
+  // recorded as expected-failure because the test identity was present and
+  // failing.
+  const red = assessRed({
+    observation: observation({
+      head: "a1",
+      state: "failing",
+      tests: [testRecord("builds a permalink", "fail")],
+      testsComplete: true,
+      failures: [
+        {
+          check: "test",
+          kind: "test",
+          signature: "error: \"cannot find module '/x/src/permalink.js' imported from /x/tests/permalink.test.js\"",
+          message: "error: \"Cannot find module '/x/src/permalink.js' imported from /x/tests/permalink.test.js\"",
+        },
+      ],
+    }),
+    expectedTest: "builds a permalink",
+    expectedFailure: "expected posts/2026/12/hello-world",
+  });
+  assert.notEqual(red.verdict, "expected-failure");
+  assert.equal(red.verdict, "invalid");
+});
+
+test("a real assertion failure is still valid RED evidence", () => {
+  // The same run's second and third groups failed on their own assertions.
+  const red = assessRed({
+    observation: observation({
+      head: "a1",
+      state: "failing",
+      tests: [testRecord("rejects a missing publishedAt", "fail")],
+      testsComplete: true,
+      failures: [
+        {
+          check: "test",
+          kind: "test",
+          signature: "error: 'missing expected exception: permalinkfor should reject a missing or unparsable publishedat with a typeerror'",
+          message: "error: 'Missing expected exception: permalinkFor should reject a missing or unparsable publishedAt with a TypeError'",
+        },
+      ],
+    }),
+    expectedTest: "rejects a missing publishedAt",
+    expectedFailure: "expected a TypeError",
+  });
+  assert.equal(red.verdict, "expected-failure");
+});
+
+test("setup failures are classified without hiding assertion failures", () => {
+  for (const text of [
+    "error: \"Cannot find module '/x/src/permalink.js'\"",
+    "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'left-pad'",
+    "SyntaxError: Unexpected token '}'",
+    "does not provide an export named 'permalinkFor'",
+  ]) {
+    assert.equal(looksLikeSetupFailure(text), true, text);
+  }
+  for (const text of [
+    "error: 'Missing expected exception: permalinkFor should reject a bad date'",
+    "AssertionError: expected 'posts/2026/12/x' to equal 'posts/2026/11/x'",
+    "error: 'permalinkFor should validate the title before doing any slug work'",
+  ]) {
+    assert.equal(looksLikeSetupFailure(text), false, text);
+  }
 });
