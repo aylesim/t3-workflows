@@ -293,6 +293,64 @@ installed `app.asar`, in addition to the official authoring skill:
 - **A v2 schema can be changed after its runs end, but not while one is unfinished.** Completed v2
   runs do not prevent editing the same `(name, version)`; an active one does.
 
+### Verified while building `issue-implement` (2026-12-01)
+
+- **`Schema.Struct` has no `.extend`.** A step's return schema that starts from another struct must
+  be declared in full; `OsSchema.extend({...})` fails at runtime with
+  `OsSchema.extend is not a function` and pauses the run.
+- **An in-place edit of a definition body is not loaded by the running server.** A run started after
+  copying the corrected file still reported the old failure until the server was restarted. Copying
+  the folder is not enough; the `~/.t3/workflows` watcher must observe the change, or the server must
+  restart. This confirms the reload caveat recorded above.
+- **`agent` results are journaled per step, so a partial real run is diagnostic.** A run that stopped
+  at `verification-unavailable` still returned the assessment, plan, validated/rejected plan revision
+  and group records, which is enough to prove the deterministic gates fired.
+- **A child workflow invoked with a payload field it does not declare is silently dropped.** The
+  `ignoreRuns` field had to be added to `issue-assess`'s payload schema before the parent's exclusion
+  reached the child; the workflow then correctly returned `needs-info` instead of
+  `already-in-progress`.
+- **`gh pr create` needs a branch with commits ahead of base.** A draft PR must be created only after
+  the first commit; `issue-implement` creates it lazily at the first RED push.
+- **Provider availability is reported per project.** An agent can fail with
+  `Provider instance "opencode" is disabled for project …` even when the provider is enabled
+  globally; `isAvailabilityFailure` classifies it correctly, but a fresh T3 home without the user's
+  provider settings reproduces it.
+- **A recreated worktree does not restore the branch.** An agent worktree created from the base
+  commit is empty of earlier commits, so durable state can say a group is verified while the branch
+  it runs on does not contain that work. `issue-implement` now proves every recorded RED and GREEN
+  commit is an ancestor of the head before trusting a group, and replays stale groups. A live run
+  delivered a "ready" pull request whose branch held one remediation commit as a result; that
+  evidence is no longer counted as a TDD cycle.
+- **Two copies of a shared key normalize differently.** `issue-decompose` and the new workflow each
+  defined `issueLeaseKey`. One stripped a trailing `.git` and the other did not, so
+  `owner/repo.git` and `owner/repo` produced different lease keys for the same issue. The key is now
+  imported from one module and normalization strips `.git` once.
+- **A helper called but not imported fails only when that branch runs.** `validateReplan` was called
+  in the replan step but never imported; the first run that reached replanning paused with
+  `validateReplan is not defined`. Static tests over `plan-core.ts` could not see it because the
+  definition file is never executed by `node --test`. A source-level guard in the test suite now
+  checks that every `plan-core` helper called by `definition.ts` appears in its import list.
+- **`node --test` reports a thrown setup error as `error: "<message>"`.** The failure extractor did
+  not match that shape, so the only captured failure was the generic `test failed` tail. A
+  `Cannot find module` failure was therefore indistinguishable from a real assertion failure, and a
+  test that never executed its assertion was accepted as RED evidence. The extractor now captures
+  the `error:` line, and `looksLikeSetupFailure` classifies module-resolution, import and syntax
+  errors so they cannot count as behavioral RED.
+- **A new module makes the first RED ambiguous.** A test that imports a module the issue has not
+  created yet fails with `ERR_MODULE_NOT_FOUND` before any assertion runs. That is a setup failure,
+  not RED evidence, so the workflow rejects it and the tests session must either create the module
+  shell or use a dynamic import so the assertion itself runs and fails.
+- **Step results are truncated in the CLI and the journal.** `t3 workflow show --json` and the
+  `workflow_steps.result_json` column both cap a step result at about 8000 characters, so a large
+  structured result (a verification record with per-criterion evidence) is not fully recoverable
+  from the journal. Read the durable `workflow_store` state and the final result instead.
+
+### Command timeout in a step (2026-12-01)
+
+- A `ci-wait-<label>-<n>` sleep and a subsequent CI observation step kept their own journal entries,
+  so a long RED/GREEN loop produces many `ci-*` and `sleep` steps. The names include the group id,
+  the attempt and the poll, which keeps them unique as the runtime requires.
+
 ### Provider-neutral checks in the `pr-delivery` family (2026-11-28)
 
 - GitHub check runs expose `app.slug` (`github-actions`, `circleci`) and `details_url`; commit

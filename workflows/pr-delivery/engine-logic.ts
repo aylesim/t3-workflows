@@ -95,6 +95,24 @@ export interface ClassificationResult {
 }
 
 const ANSI = /\u001b\[[0-9;]*m/g;
+/**
+ * CI logs prefix every line with `<job>\t<step>\t<timestamp>Z `. Stripping that
+ * makes the Node/TAP lines the parser looks for appear at the start of a line
+ * again; without it an indented `not ok` is invisible and a real failing test
+ * is misreported as an undiscovered one.
+ */
+export function stripLogPrefix(input: string): string {
+  return input
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(ANSI, "")
+        .replace(/^[^\t]*\t[^\t]*\t\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, "")
+        .replace(/^\s*\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?/, ""),
+    )
+    .join("\n");
+}
+
 const ISO_TIME = /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?/g;
 const CLOCK = /\b\d+(?:\.\d+)?\s?(?:ms|s|m|sec|secs|seconds|minutes)\b/g;
 const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g;
@@ -336,6 +354,8 @@ export interface MergeFacts {
   documentationAccepted: boolean;
   closingRefsRequired: boolean;
   closingRefsPresent: boolean;
+  /** Implementation phase recorded in the PR body, when issue-implement owns it. */
+  implementationPhase?: string | null;
 }
 
 /**
@@ -373,6 +393,11 @@ export function mergeBlockers(facts: MergeFacts): string[] {
   if (facts.closingRefsRequired && !facts.closingRefsPresent) {
     blockers.push("closing-reference-missing");
   }
+  // A PR owned by an in-flight issue-implement execution is never eligible,
+  // even if someone cleared the draft flag by hand.
+  if (facts.implementationPhase && facts.implementationPhase !== "ready") {
+    blockers.push(`implementation-incomplete:${facts.implementationPhase}`);
+  }
   return [...new Set(blockers)];
 }
 
@@ -407,6 +432,29 @@ const INFRA_PATTERNS = [
 export function looksInfrastructure(text: string): boolean {
   const lower = text.toLowerCase();
   return INFRA_PATTERNS.some((pattern) => pattern.test(lower));
+}
+
+const SETUP_FAILURE_PATTERNS = [
+  /cannot find module/i,
+  /cannot find package/i,
+  /err_module_not_found/,
+  /modulenotfounderror/,
+  /no module named/,
+  /failed to resolve import/i,
+  /cannot resolve/i,
+  /syntaxerror/,
+  /unexpected token/i,
+  /is not a function: .*import/i,
+  /does not provide an export named/i,
+];
+
+/**
+ * A failure that prevented the test body from running at all. A missing module,
+ * a broken import or a syntax error is not a behavioral assertion failure: the
+ * assertion never executed, so it cannot prove anything about the behavior.
+ */
+export function looksLikeSetupFailure(text: string): boolean {
+  return SETUP_FAILURE_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 export interface CircleCiIds {
@@ -461,6 +509,10 @@ const CANDIDATE = [
   /●\s+(.{3,180})/,
   /^\s*FAIL\s+(.{3,180})$/i,
   /^\s*(?:Error|AssertionError|TypeError|ReferenceError|RangeError):\s*(.{3,180})$/i,
+  // Node's test runner reports a thrown setup error as `error: "<message>"`;
+  // without this the only captured failure is the generic tail, which hides
+  // whether the test body ever ran.
+  /^\s*error:\s*["'](.{3,180})["']?\s*$/i,
   /^\s*error\s+(?:TS\d+|\S+):\s*(.{3,180})$/i,
 ];
 
@@ -470,7 +522,7 @@ export function extractFailures(
   ids: CircleCiIds = {},
   limit = 8,
 ): FailureEvidence[] {
-  const text = redactSecrets(output).replace(ANSI, "");
+  const text = redactSecrets(stripLogPrefix(output));
   const evidence: FailureEvidence[] = [];
   const seen = new Set<string>();
   for (const line of text.split(/\r?\n/)) {
@@ -519,7 +571,7 @@ const TEST_FILE = /((?:^|\/)[\w./-]+\.(?:test|spec)\.(?:[cm]?[jt]sx?|mjs))$/;
 
 /** Parse Node/TAP-style tests from a log without inventing execution. */
 export function extractTests(check: string, output: string): { tests: TestRecord[]; complete: boolean } {
-  const text = redactSecrets(output).replace(ANSI, "");
+  const text = redactSecrets(stripLogPrefix(output));
   const tests = new Map<string, TestRecord>();
   let file: string | undefined;
   for (const line of text.split(/\r?\n/)) {

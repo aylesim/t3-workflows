@@ -58,6 +58,7 @@ import {
   resolveWorkflowModels,
 } from "./models/config.ts";
 import { agentWithFallback } from "./models/agent.ts";
+import { implementationDeliveryBlocker, parsePrMarker } from "./issue-implement/ownership.ts";
 
 const { workflow, step, agent, invoke, sleep, title, tags, subject, store } = T3;
 
@@ -672,6 +673,11 @@ async function readPr(repository: string, number: number): Promise<{ ok: true; p
 // Worktree, skills, registration.
 // ---------------------------------------------------------------------------
 
+/** The implementation phase an issue-implement run recorded in a PR body. */
+function parseImplementationPhase(body: string): string | null {
+  return parsePrMarker(body ?? "")?.phase ?? null;
+}
+
 async function registerProject(path: string, title: string): Promise<{ registered: boolean; detail: string }> {
   const candidates = [process.env.T3_BIN, join(homedir(), ".t3", "bin", "t3"), "/opt/homebrew/bin/t3", "/usr/local/bin/t3"];
   const bin = candidates.find((candidate) => candidate && existsSync(candidate));
@@ -1151,6 +1157,7 @@ async function eligibilityFacts(input: {
     documentationAccepted: input.documentationAccepted,
     closingRefsRequired: input.closingRefsRequired,
     closingRefsPresent: input.closingRefsPresent,
+    implementationPhase: parseImplementationPhase(pr.body),
   });
   return {
     blockers,
@@ -1377,6 +1384,18 @@ const prepareWorkflow = workflow(
     }
     if (initialPr.state === "MERGED" && !initialPr.mergeCommit?.oid) {
       return makeResult(payload, "blocked", { blockers: ["merged-without-merge-commit"] });
+    }
+    // A pull request produced by issue-implement is only eligible once that
+    // workflow recorded the `ready` phase. A draft flag alone is not ownership:
+    // it can be cleared by hand while the implementation is still incomplete.
+    const implementationBlocker = implementationDeliveryBlocker(initialPr.body ?? "", initialPr.isDraft);
+    if (implementationBlocker) {
+      return makeResult(payload, "blocked", {
+        blockers: [implementationBlocker],
+        head: initialPr.headRefOid,
+        baseBranch: initialPr.baseRefName,
+        summary: "The pull request belongs to an incomplete issue-implement execution.",
+      });
     }
 
     const issues = payload.issues ?? [];
@@ -2226,6 +2245,16 @@ const mergeWorkflow = workflow(
     const base = pr.baseRefName;
     if (pr.state === "CLOSED") {
       return makeResult(payload, "blocked", { blockers: ["pull-request-closed"], head: currentHead, baseBranch: base, worktree, summary: "The PR is closed." });
+    }
+    const implementationBlocker = implementationDeliveryBlocker(pr.body ?? "", pr.isDraft);
+    if (implementationBlocker) {
+      return makeResult(payload, "blocked", {
+        blockers: [implementationBlocker],
+        head: currentHead,
+        baseBranch: base,
+        worktree,
+        summary: "The pull request belongs to an incomplete issue-implement execution.",
+      });
     }
     if (payload.expectedHead && pr.headRefOid !== payload.expectedHead) {
       return makeResult(payload, "blocked", {

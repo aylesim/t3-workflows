@@ -62,6 +62,8 @@ export const Payload = Schema.Struct({
   docs: Schema.optional(DocsConventions),
   maxLinkedIssues: Schema.optional(Schema.Number),
   maxComments: Schema.optional(Schema.Number),
+  /** Run ids a composing workflow excludes from its own active-run check. */
+  ignoreRuns: Schema.optional(Schema.Array(Schema.String)),
   requirements: Schema.optional(
     Schema.Struct({ acceptanceHeadings: Schema.optional(Schema.Array(Schema.String)) }),
   ),
@@ -537,10 +539,12 @@ export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRu
       ),
     }, Effect.gen(function* () {
       const rows = yield* runs({ subject: context.issue.url });
+      const ignored = new Set(payload.ignoreRuns ?? []);
       return rows
         .filter(
           (candidate: any) =>
             candidate.id !== run.id &&
+            !ignored.has(candidate.id) &&
             ["running", "waiting", "paused"].includes(candidate.status) &&
             !(ignoreAnalysisRuns && ["issue-assess", "issue-decompose"].includes(candidate.workflow)),
         )

@@ -265,9 +265,10 @@ Remote branch deletion happens only through the authorized merge (`--delete-bran
 - Skill loading is agent-reported; provider events are not exposed to the workflow. Availability is
   verified on disk.
 - A TDD red state is recognized by the classification logic (`red-observed`), and the correction
-  brief can request a test-only change, but the current implementation does not yet automate the separate red commit and
-  red-to-green sessions. Existing failing CI tests are the verified red evidence. This remains a
-  correctness limitation for new regression coverage, not a safety blocker.
+  brief can request a test-only change, but this workflow does not automate the separate red commit
+  and red-to-green sessions. Existing failing CI tests are the verified red evidence. New work that
+  needs a real RED/GREEN cycle belongs in `issue-implement`, which owns that loop; this remains a
+  coverage limitation for corrections inside an existing PR, not a safety blocker.
 - `t3 project add` calls the same server that runs the step. It must be asynchronous; a synchronous
   CLI call deadlocks the server loop and is recorded only as a registration warning.
 - The workflow can only observe provider availability through `agent.try`; it cannot read quota

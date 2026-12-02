@@ -4,7 +4,7 @@
 
 [![T3 Code workflows](https://img.shields.io/badge/T3_Code-durable_workflows-8b5cf6?style=flat-square)](https://t3.codes)
 [![TypeScript](https://img.shields.io/badge/TypeScript-workflows-3178c6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Workflow count](https://img.shields.io/badge/workflows-3-22c55e?style=flat-square)](#what-is-in-the-box)
+[![Workflow count](https://img.shields.io/badge/workflows-4-22c55e?style=flat-square)](#what-is-in-the-box)
 [![GitHub stars](https://img.shields.io/github/stars/aylesim/t3-workflows?style=flat-square&logo=github)](https://github.com/aylesim/t3-workflows/stargazers)
 
 A personal collection of executable software engineering workflows for T3 Code.
@@ -34,6 +34,7 @@ No custom orchestration engine. No external memory service. No prompt-only autom
         <li><a href="#codebase-analysis-graph">codebase-analysis</a></li>
         <li><a href="#issue-assess-graph">issue-assess</a></li>
         <li><a href="#issue-decompose-graph">issue-decompose</a></li>
+        <li><a href="#issue-implement-graph">issue-implement</a></li>
         <li><a href="#pr-prepare-at-a-glance">pr-prepare</a></li>
         <li><a href="#pr-merge-graph">pr-merge</a></li>
         <li><a href="#pr-delivery-composition">pr-delivery</a></li>
@@ -55,6 +56,7 @@ No custom orchestration engine. No external memory service. No prompt-only autom
         <li><a href="#codebase-analysis">codebase-analysis</a></li>
         <li><a href="#issue-assess">issue-assess</a></li>
         <li><a href="#issue-decompose">issue-decompose</a></li>
+        <li><a href="#issue-implement">issue-implement</a></li>
         <li><a href="#pr-prepare">pr-prepare</a></li>
         <li><a href="#pr-merge">pr-merge</a></li>
         <li><a href="#pr-delivery">pr-delivery</a></li>
@@ -92,6 +94,7 @@ The result is automation that can be inspected, tested and replayed like softwar
 | [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation that passes structured evidence from one model to another. | primary → strong | No |
 | [`issue-assess`](workflows/issue-assess-v9.ts) | Read-only assessment of issue readiness, relevance, dependencies, granularity and criterion-level completion. | primary + strong | No |
 | [`issue-decompose`](workflows/issue-decompose.ts) | Turn an oversized issue into validated, native GitHub sub-issues with dependency edges. | primary + strong | GitHub issues |
+| [`issue-implement`](workflows/issue-implement.ts) | Implement one assessed issue as a TDD procedure and leave a remotely verified PR ready for review. Never merges. | primary, strong only on escalation | Branch, worktree, draft PR |
 | [`pr-prepare`](workflows/pr-delivery.ts) | Bring a PR to a verified, merge-ready state. Never merges. | primary + strong | Worktree only |
 | [`pr-merge`](workflows/pr-delivery.ts) | Deterministically merge a ready PR and verify the integrated commit. No model. | None | GitHub |
 | [`pr-delivery`](workflows/pr-delivery.ts) | Thin composition: `pr-prepare` then `pr-merge`. | primary + strong | Via children |
@@ -174,6 +177,59 @@ flowchart TD
 
 `issue-decompose` only proposes in the model step. GitHub mutations are deterministic, journaled and
 idempotent. A preview mode runs the full decomposition without publishing.
+
+### issue-implement graph
+
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
+flowchart TD
+  S([Issue + optional assessment]) --> G{Deterministic pre-gate}
+  G -->|wayfinder / wontfix / blocked / decomposed| X([Typed blocker])
+  G -->|ok| A[issue-assess v8 if stale]
+  A --> E{Eligibility}
+  E -->|inconclusive / oversized| X
+  E -->|ok| L[Issue lease + worktree]
+  L --> P[primary planning]
+  P --> V{Plan validation}
+  V -->|errors| R[One bounded revision] --> V
+  V -->|ok| H{Architectural risk}
+  H -->|evidence-backed| D[strong diagnosis]
+  H -->|routine| T
+  D --> T
+  T[RED: tests only<br/><b>primary</b>] --> RC[Remote CI on exact commit]
+  RC --> RV{Valid RED evidence?}
+  RV -->|undiscovered / unexpected / missing| T
+  RV -->|already passing| V2[Investigate, record verified]
+  RV -->|expected failure| GR[GREEN: implementation<br/><b>primary</b>]
+  GR --> GC[Remote CI on exact commit]
+  GC -->|passing| N{More groups?}
+  GC -->|failure| ST{Progress?}
+  ST -->|no, at threshold| SD[strong diagnosis]
+  ST -->|correct| GR
+  SD --> GR
+  N -->|yes| T
+  N -->|no| FV[Final verification<br/><b>primary</b>, read-only]
+  FV --> FC{Every requirement verified?}
+  FC -->|no, within budget| GR
+  FC -->|yes| PR([Draft PR marked ready])
+  FC -->|mandatory gap remains| IC([Incomplete, draft stays])
+  classDef input fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
+  classDef agent fill:#1d1925,stroke:#8b5cf6,color:#e9d5ff,stroke-width:1.5px
+  classDef det fill:#171717,stroke:#383838,color:#d4d4d4,stroke-width:1.5px
+  classDef wait fill:#211a10,stroke:#f59e0b,color:#fbbf24,stroke-width:1.5px
+  classDef ok fill:#102018,stroke:#22c55e,color:#86efac,stroke-width:1.5px
+  classDef stop fill:#241414,stroke:#ef4444,color:#fca5a5,stroke-width:1.5px
+  class S,PR ok
+  class A,P,T,GR,FV,D,SD agent
+  class G,E,V,H,RC,RV,GC,ST,N,FC det
+  class R,RC,GC wait
+  class X,IC stop
+```
+
+`issue-implement` is the first workflow that writes code. Ownership is protected by the shared issue
+lease, the shared PR lease and a phase marker in the PR body; `pr-prepare` and `pr-merge` refuse a
+marked PR until its phase is `ready`. The strong profile is a bounded exception path, never a stage:
+an ordinary implementation completes without it.
 
 ### pr-prepare at a glance
 
@@ -444,6 +500,7 @@ Role mapping is central in [`workflows/models/config.ts`](workflows/models/confi
 | `codebase-analysis` | `explore` → primary, `analyze` → strong |
 | `issue-assess` | `assessment` → primary, `stronger` → strong |
 | `issue-decompose` | `decomposition` → primary, `assessment` → primary, `stronger` → strong |
+| `issue-implement` | `planning` → primary, `tests` → primary, `implementation` → primary, `verification` → primary, `diagnosis` → strong |
 | `pr-prepare` | `correction` → primary, `diagnosis` → strong |
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
@@ -469,6 +526,13 @@ workflows/                    T3 workflow definitions (loaded by T3)
     decompose-core-v2.ts      semantic coverage, dependency, label and publication logic
     context-v2.ts             read-only parent/sub-issue/decision/capability context
     github-v2.ts              deterministic creation, intent recovery and relationship mutations
+  issue-implement.ts          one assessed issue -> remotely verified pull request
+  issue-implement/
+    definition.ts             workflow body, schemas and briefs
+    plan-core.ts              eligibility, plan validation, RED verdicts, progress, escalation, final coverage
+    ownership.ts              shared leases' PR phase marker and delivery isolation
+    workspace.ts              worktree, commit/push and pull-request mutations
+    context.ts                read-only issue relationship and pull-request context
   pr-delivery.ts              three definitions: pr-prepare, pr-merge, pr-delivery
   pr-delivery/
     engine-logic.ts           pure progress, merge-gate and cleanup decisions
@@ -478,6 +542,7 @@ tests/
   models.test.ts              model profile resolution and precedence tests
   issue-assess.test.ts        issue routing and staleness tests
   issue-decompose.test.ts     semantic coverage, graph, recovery and publication tests
+  issue-implement.test.ts     eligibility, plan, TDD, escalation and coverage tests
   pr-delivery.test.ts         Node tests for pure logic and Git boundaries
   pr-delivery.ci.test.ts      provider-neutral verification tests
 archive/                      definitions and history T3 must not load
@@ -485,6 +550,7 @@ docs/
   models.example.json         template for ~/.config/t3-workflows/models.json
   issue-assess.md             assessment inputs, context, outcomes, limitations
   issue-decompose.md          decomposition contract, validation, publication and recovery
+  issue-implement.md          implementation contract, TDD loop, escalation, handoff
   pr-delivery.md              inputs, memory, policy, limitations
   t3-workflow-api.md          verified notes for the installed T3 build
 AGENTS.md                     rules for agents changing this repository
@@ -663,6 +729,51 @@ security/privacy constraints, evidence duties and compound clauses each need the
 same-agent audit reviews the semantics and may trigger one bounded revision before anything is
 published. Details and recovery semantics are in
 [`docs/issue-decompose.md`](docs/issue-decompose.md).
+
+### issue-implement
+
+Implements one assessed issue and leaves a remotely verified draft pull request ready for review. It
+does not merge, it does not perform the future `pr-review`, and it never runs the target project's
+checks locally.
+
+```sh
+t3 workflow start issue-implement \
+  --input '{
+    "project":"/absolute/path/to/registered/project",
+    "repository":"owner/repo",
+    "issue":42
+  }' \
+  --key "issue-implement/owner-repo-42-20261201"
+```
+
+A deterministic pre-gate rejects ineligible work before any model call: non-open issues, Wayfinder
+and human-only labels, open native blocked-by relationships, parents with open sub-issues, slices of
+an open parent, an unowned open pull request and another run's live lease. A ready label is only a
+routing signal, never proof of readiness. A supplied assessment is revalidated against the base SHA
+and issue revision; otherwise `issue-assess` v8 runs as a native child, excluding this run from its
+own active-run check.
+
+The workflow then takes the shared issue lease, prepares an isolated worktree at the verified base
+commit, plans with the `primary` profile and validates the plan structurally (every behavior in
+exactly one coherent group, every criterion mapped). Each TDD group runs a real remote cycle: RED
+writes tests only, the workflow rejects any production change in that commit, and the resulting CI
+observation is classified as expected failure, unrelated failure, undiscovered test, already-passing
+behavior, infrastructure failure or missing evidence. A failing pipeline is never accepted as RED
+evidence. GREEN implements the behavior; a failure consumes a correction, is classified as progress
+or no-observable-progress from actual failures, and only two meaningful attempts without progress
+reach the strong profile. The remaining groups may be revised once when verified work invalidates
+them.
+
+Final verification is a fresh read-only session that must verify every requirement with concrete
+evidence, satisfy each negative obligation, confirm documentation and report any weakened behavior
+or requirement drift. Missing work returns to implementation within the budget; an unresolved
+mandatory item returns `implementation-incomplete` or `verification-failed`, and the pull request
+stays a draft.
+
+The PR carries a phase marker written only by deterministic steps. `pr-prepare` and `pr-merge`
+refuse a marked PR whose phase is not `ready`, so a cleared draft flag or an expired lease cannot
+make an incomplete implementation deliverable. Full inputs, outcomes, escalation policy, durable
+state and limitations are in [`docs/issue-implement.md`](docs/issue-implement.md).
 
 ### pr-prepare
 
@@ -882,6 +993,86 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   been exercised through a live successful merge.
 - **Correction loop:** exercised by deterministic tests but not yet by a live failing PR with an
   agent-produced correction. Do not treat it as production-validated until that run exists.
+- **`issue-implement` v1 (2026-12-01):** 101 deterministic tests cover eligibility, the cheap
+  pre-gate, assessment freshness, decomposed-parent exclusion, native blockers, ownership
+  reservation, plan validation and bounded revision, architectural signals, every escalation trigger
+  and budget, all RED verdicts including setup failures, test-only diffing, progress versus
+  stagnation, removed and skipped tests, semantic test review, stale-evidence invalidation, final
+  coverage fails-closed behavior, change-authorization handling, exact-commit CI reuse, the PR phase
+  marker and merge-gate isolation, the commit/recovery Git boundaries, and a source-level guard that
+  every helper the definition calls is imported.
+
+  Live validation used the disposable `aylesim/issue-implement-probe` repository (a three-file
+  JavaScript library with GitHub Actions running `node --test`). Evidence:
+
+  - **Complete successful run `8ae307b2a8b5312aec7ac57aca2374c1`:** outcome `ready`,
+    `readyForReview: true`, `nextWorkflow: pr-prepare`, in 6m22s. Three model calls, all
+    `commandcode/deepseek/deepseek-v4.1-flash` on the `primary` profile; **zero** escalations and
+    **zero** availability failures, so an ordinary implementation completed without invoking the
+    strong profile. Three remote CI executions on GitHub Actions. Its delivered branch, however,
+    contained only one remediation commit: the group-level RED/GREEN evidence below comes from run
+    `b2c94a57a3ab22e2f91a60a509fc52ad`. That resume defect is now fixed and covered by tests.
+  - **Real RED then GREEN (run `b2c94a57a3ab22e2f91a60a509fc52ad`):** group
+    `reject-non-string-input` recorded `red=expected-failure` at `d7328d1ed5` (three behavioral
+    tests executed and failed: `rejects a number…`, `rejects null…`, `rejects a non-string before
+    calling any of its string methods`) and `green=passing` at `5b6cf06db7` after a four-line guard
+    was added. Group `preserve-plain-string-slug` recorded `red=already-passing` at `ca786a3`: its
+    test passed immediately, so the workflow ran a read-only investigation, recorded the behavior as
+    already implemented and did **not** manufacture a RED cycle.
+  - **Produced code:** a pure `isStringValue` guard using a captured `String.prototype.valueOf`
+    brand check, so rejecting a value never invokes a method on it — an implementation of criterion
+    C4 that the plan did not prescribe. Delivered at `7754273d73`; PR #5 was marked ready only after
+    final verification reported every criterion `verified` and all six negative obligations
+    satisfied.
+  - **Delivery isolation, both directions:** `pr-prepare` returned `ready` for the `phase=ready` PR.
+    After rewriting the marker to `phase=incomplete`, both `pr-merge` runs returned
+    `blocked` with `implementation-incomplete:incomplete` — once while the PR was a draft, and again
+    after the draft flag was cleared by hand — and the PR stayed open and unmerged.
+  - **Fail-closed checks observed:** a RED pipeline whose intended test never executed (the
+    fixture's test command could not resolve the file) was rejected as RED evidence and retried
+    rather than implemented; an inconclusive assessment was refused before any model call for
+    implementation; a reused worktree left dirty by a cancelled run was refused instead of
+    overwritten; and an interrupted run's committed-but-unpushed state was recovered by its attempt
+    marker.
+
+  Three real defects were found only by running it and are fixed: `Schema.Struct` had no `.extend`;
+  `commitAndPush` trusted a stale `origin/<branch>` ref when the remote branch had been deleted; and
+  GitHub Actions log prefixes hid executed TAP tests from the shared parser, which made a genuinely
+  failing test look undiscovered. A fourth was a design flaw: the verdict treated an
+  issue-mandated change as unauthorized weakening, so verification now requires an explicit
+  authorization verdict per reported change. A fifth was found later by reading the delivered
+  commits: run `8ae307b2a8b5312aec7ac57aca2374c1` reported `ready` while its branch contained only a
+  single remediation commit, because a resumed run reloaded `verified` group records while its
+  worktree had been recreated from the base commit. Recorded RED and GREEN commits are now proven to
+  be ancestors of the branch head before a group is trusted, and stale groups are replayed. That
+  final run therefore overstates what it demonstrated: its **plan quality, RED/GREEN classification,
+  already-passing handling and escalation behaviour are supported by run `b2c94a57a3ab22e2f91a60a509fc52ad`
+  and the delivered commits**, but the `ready` outcome of `8ae307b2a8b5312aec7ac57aca2374c1` was
+  produced by a branch that had lost its earlier TDD commits.
+- **Corrected-build end-to-end validation (2026-12-01, run `60b72ed7f89aea80899cf21c5dda67fb`):** a
+  fresh issue on a clean baseline (`aylesim/issue-implement-probe#6`, permalink generation, five
+  acceptance criteria over a new module) reached `ready` with PR #10. Five behavioral groups; three
+  produced real RED→GREEN cycles (`g1`, `g3`, `g4`) and two were legitimately `already-passing`
+  (`g2`, `g5`, each recorded with a read-only investigation rather than a manufactured cycle). Every
+  recorded RED and GREEN commit is an ancestor of the delivered head `3f2ee801bc`, CI ran on each
+  exact SHA (RED failing, GREEN passing), and 23 CI executions were observed. All model usage was
+  `primary`; **zero** escalations and **zero** availability failures. The remediation commit
+  strengthened the two weakest tests and fixed a real source defect (`new Date(null)` returning the
+  epoch instead of throwing); verification recorded both as `strengthened` with concrete
+  justifications and no weakening.
+  The same campaign also exercised recovery live: run `72d9d9ed49b9418447a62a89dc0ba73b` was started
+  with five `verified` group records whose worktree and branch had been deleted. `verify-heads`
+  returned no reachable commits and all five groups were reset to `pending` with an explicit note, so
+  the run replayed instead of reporting ready.
+  This campaign is also what exposed the remaining defects: `validateReplan` was called but never
+  imported and paused the first run to reach replanning; a RED test that failed with
+  `Cannot find module` was accepted as `expected-failure` although its assertion never ran; and
+  semantic test review did not exist, so an assertion removed while the test name stayed could have
+  passed. All three are fixed and covered.
+
+- **Two runtime facts established during `issue-implement` development:** `Schema.Struct` has no
+  `.extend`, so a step's return schema must be declared in full; and an in-place body edit was not
+  picked up by the running server until it was restarted, confirming the documented reload caveat.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -896,6 +1087,9 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
   verified on disk; whether the provider loaded it is recorded as `reported`, not `verified`.
 - **TDD red-to-green is partial.** Existing failing CI tests are verified red evidence; a separate
   test-only commit followed by a fresh green session is not automated yet.
+- **`issue-implement` is GitHub-only and single-issue.** It implements one issue; the external
+  orchestrator that maintains several concurrent slots is out of scope. It cannot observe a provider
+  skill event, so skill loading is recorded as reported while availability is verified on disk.
 - **Branch protection may be unavailable.** Callers must state `branchProtection` and
   `reviewsRequired` when GitHub cannot expose them; otherwise merge eligibility stays blocked.
 - **Cleanup does not remove temporary T3 project registrations.** It removes the worktree and local
@@ -907,6 +1101,12 @@ Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
 
 ## Documentation
 
+- [`docs/issue-implement.md`](docs/issue-implement.md) — implementation inputs, TDD procedure,
+  eligibility, escalation policy, durable state, handoff and limitations.
+- [`docs/issue-decompose.md`](docs/issue-decompose.md) — decomposition contract, validation,
+  publication and recovery.
+- [`docs/issue-assess.md`](docs/issue-assess.md) — assessment inputs, context, outcomes and
+  limitations.
 - [`docs/pr-delivery.md`](docs/pr-delivery.md) — inputs, memory structure, decision policy, merge
   gates and limitations.
 - [`docs/t3-workflow-api.md`](docs/t3-workflow-api.md) — API notes verified against the installed T3
