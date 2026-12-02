@@ -71,7 +71,7 @@ availability failures (rate limit, quota, model access, unreachable provider, or
 before completing), never for an incorrect assessment, a failed check, a timeout or output that did
 not match the schema. The list is finite; an identical fallback is one bounded retry. The result's
 `models` array records every attempt, its failure reason and the model that actually ran. See the
-[model configuration](../README.md#model-configuration) section for the file format.
+[model policy](../README.md#model-policy) section for the file format.
 
 `requirements.acceptanceHeadings` **adds** headings to a built-in multilingual list (English,
 Italian, Spanish, French, German, Portuguese and Dutch variants). Matching is language-independent:
@@ -300,4 +300,5 @@ same corrected body.
   intentional.
 - Stronger review is optional; when unavailable, unresolved uncertainty remains explicit.
 - Staleness is reported, not enforced: a downstream workflow must reject stale assessments.
-- No `issue-decompose`, `issue-implement`, `issue-triage` or delivery workflow is implemented here.
+- `issue-triage` is not implemented anywhere in this repository. Decomposition, implementation and
+  delivery live in their own workflows; this page only covers assessment.
