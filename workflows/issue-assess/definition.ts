@@ -12,8 +12,8 @@ import {
   isAssessmentStale,
   routeLabels,
   type Outcome,
-} from "./assess-v7.ts";
-import { gatherContext } from "./context-v7.ts";
+} from "./assess-v9.ts";
+import { gatherContext } from "./context-v9.ts";
 import {
   configuredModelEntries,
   modelEntrySchema,
@@ -47,7 +47,7 @@ const DocsConventions = Schema.Struct({
   maxCharsPerSource: Schema.optional(Schema.Number),
 });
 
-const Payload = Schema.Struct({
+export const Payload = Schema.Struct({
   project: Schema.String,
   repository: Schema.String,
   issue: Schema.Number,
@@ -293,7 +293,7 @@ const DimensionsSchema = Schema.Struct({
   }),
 });
 
-const ResultSchema = Schema.Struct({
+export const ResultSchema = Schema.Struct({
   repository: Schema.String,
   issueNumber: Schema.Number,
   issueUrl: Schema.String,
@@ -430,6 +430,7 @@ function assessmentBrief(input: {
     "",
     "## Required assessment",
     "Assess relevance, requirements, dependencies, granularity and verification feasibility. Use concrete repository evidence and cite paths or source references.",
+    "Set requirements.sufficient to true only when implementation can proceed without a human product decision. Every entry you put in requirements.ambiguities or requirements.missingDecisions is treated as blocking and prevents readiness, so list only genuine blockers there. Put optional, non-blocking or out-of-scope-for-now questions in unresolvedQuestions instead; that field never blocks readiness. A blocking ambiguity or missing decision and sufficient: true are contradictory: if a human must decide before implementation, set sufficient to false and record it in missingDecisions.",
     "Do not declare the issue implemented merely because related code or tests exist. Do not invent product requirements or override accepted decisions. Distinguish observed facts from judgments.",
     "A ready recommendation must mean one fresh inexpensive coding session can implement, test and review a coherent vertical slice.",
     "If decomposition is recommended, give structured slices with sequencing but do not create sub-issues.",
@@ -484,7 +485,9 @@ function strongerBrief(input: {
   ].join("\n");
 }
 
-const bodyFor = (ignoreAnalysisRuns: boolean) =>
+export type ReadinessRules = "legacy" | "current";
+
+export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRules) =>
   Effect.fn(function* (payload, run) {
     yield* title(`Assess issue #${payload.issue}: ${payload.repository}`);
     yield* tags(["issue-assess"]);
@@ -589,6 +592,7 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
 
     let assessmentElapsedMs = 0;
     let assessmentExhausted = false;
+    let explorationWasExhausted = false;
     if (!deterministic) {
       const assessStart = yield* step("assess-clock", { returns: Schema.Struct({ nowMs: Schema.Number }) }, Effect.sync(() => ({ nowMs: Date.now() })));
       const scored = yield* agentWithFallback({
@@ -627,9 +631,18 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
         rationale = "The assessment model could not run; no readiness conclusion is claimed.";
       } else {
         assessment = scored.value;
+        explorationWasExhausted = explorationExhausted({
+          toolCallsReported: assessment.exploration.toolCallsReported,
+          advisoryToolCalls,
+          elapsedMs: assessmentElapsedMs,
+          timeoutMinutes: explorationMinutes,
+          stoppedReason: assessment.exploration.stoppedReason,
+        });
         const originalCriteriaCount =
           context.requirements.status === "complete" ? context.requirements.acceptanceCriteria.length : 0;
-        const completionOverall = effectiveCompletion(assessment, originalCriteriaCount);
+        const completionOverall = effectiveCompletion(assessment, originalCriteriaCount, {
+          legacy: readinessRules === "legacy",
+        });
         dimensions = deriveDimensions({
           routing: labelRouting.routing,
           assessment,
@@ -638,13 +651,26 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
           openPullRequest: Boolean(openPr),
           activeRun: activeRuns.length > 0,
           requirementsExtraction: context.requirements.status,
+          legacyRequirementLists: readinessRules === "legacy",
         });
-        const decided = outcomeFromDimensions(dimensions, labelRouting.routing, completionOverall);
+        const decided = outcomeFromDimensions(dimensions, labelRouting.routing, completionOverall, {
+          allowUnverifiedNewFeature: readinessRules === "current",
+          explorationExhausted: explorationWasExhausted,
+        });
         outcome = decided.outcome;
         rationale = `${decided.rationale}. ${assessment.relevance.rationale}`.trim();
         if (completionOverall !== assessment.completion.overall) {
           limitations.push(
             `Criterion-level evidence lowered the declared completion (${assessment.completion.overall} -> ${completionOverall}).`,
+          );
+        }
+        if (
+          readinessRules === "current" &&
+          assessment.requirements.sufficient === true &&
+          (assessment.requirements.ambiguities.length > 0 || assessment.requirements.missingDecisions.length > 0)
+        ) {
+          limitations.push(
+            "The assessment declared the requirements sufficient while listing a blocking ambiguity or missing decision; the structured evidence is inconsistent, so the requirement dimension is treated conservatively as blocking.",
           );
         }
         if (dimensions.decomposition.recommended && dimensions.decomposition.slices.length === 0) {
@@ -720,10 +746,16 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
         openPullRequest: Boolean(openPr),
         activeRun: activeRuns.length > 0,
         requirementsExtraction: context.requirements.status,
+        legacyRequirementLists: readinessRules === "legacy",
       });
-      const decided = outcomeFromDimensions(dimensions, labelRouting.routing, "unverified");
-      outcome = decided.outcome;
-      rationale = decided.rationale;
+      if (readinessRules === "legacy") {
+        const decided = outcomeFromDimensions(dimensions, labelRouting.routing, "unverified");
+        outcome = decided.outcome;
+        rationale = decided.rationale;
+      }
+      // With the current rules, an absent assessment never derives readiness:
+      // the deterministic outcome or assessment-inconclusive already set above
+      // remains authoritative.
     }
 
     const complexity = assessment
@@ -751,17 +783,7 @@ const bodyFor = (ignoreAnalysisRuns: boolean) =>
       advisoryToolCalls,
       elapsedMs: assessmentElapsedMs,
       toolCallsReported: assessment?.exploration?.toolCallsReported ?? null,
-      exhausted:
-        assessmentExhausted ||
-        (assessment
-          ? explorationExhausted({
-              toolCallsReported: assessment.exploration.toolCallsReported,
-              advisoryToolCalls,
-              elapsedMs: assessmentElapsedMs,
-              timeoutMinutes: explorationMinutes,
-              stoppedReason: assessment.exploration.stoppedReason,
-            })
-          : false),
+      exhausted: assessmentExhausted || explorationWasExhausted,
     };
     if (explorationMetrics.exhausted) {
       limitations.push(
@@ -896,13 +918,13 @@ function makeFailure(payload: any, message: string, assessedAt: string): any {
 export const assessWorkflowV7 = workflow(
   "issue-assess",
   { version: 7, payload: Payload, returns: ResultSchema },
-  bodyFor(false),
+  bodyFor(false, "legacy"),
 );
 
 export const assessWorkflowV8 = workflow(
   "issue-assess",
   { version: 8, payload: Payload, returns: ResultSchema },
-  bodyFor(true),
+  bodyFor(true, "current"),
 );
 
 export const assessWorkflows = [assessWorkflowV7, assessWorkflowV8];

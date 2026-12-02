@@ -4,11 +4,16 @@
 implementation by an inexpensive coding model. It never creates a worktree, never edits the
 repository, and never writes to GitHub issues, labels, branches or pull requests.
 
-- Definition: `workflows/issue-assess-v8.ts`, version 8 (version 7 keeps the same body for existing
-  journals; versions 1 and 2 are also retained)
-- Shared body for versions 7 and 8: `workflows/issue-assess/definition.ts`
-- Pure routing, extraction, dimensions and outcome logic: `workflows/issue-assess/assess-v7.ts`
-- Read-only context gathering: `workflows/issue-assess/context-v7.ts`
+- Definition: `workflows/issue-assess-v9.ts`, version 9 (versions 7 and 8 are retained; version 7
+  keeps its original readiness rule for stored journals, version 8 is the corrected body invoked by
+  `issue-implement`; versions 1 and 2 are also retained)
+- Shared body and schemas, with registration for versions 7 and 8:
+  `workflows/issue-assess/definition.ts`
+- Version 9 re-export at a fresh module path: `workflows/issue-assess/definition-v9.ts`
+- Pure routing, extraction, dimensions and outcome logic: `workflows/issue-assess/assess-v9.ts`
+  (`assess-v7.ts` re-exports it for the existing version-1/7 tests and imports)
+- Read-only context gathering: `workflows/issue-assess/context-v9.ts`
+  (`context-v7.ts` re-exports it for the existing imports)
 - Tests: `tests/issue-assess.v7.test.ts` (version 1 logic keeps `tests/issue-assess.test.ts`)
 
 ## Inputs
@@ -148,6 +153,28 @@ promised behaviour; a narrower claim needs explicit authorization evidence from 
 maintainer decision or an accepted ADR. Implementer-written docs and merged PR descriptions are not
 authorization.
 
+Completion evidence answers *whether the work already exists*. Requirement sufficiency answers
+*what should exist*. They are independent: a brand-new feature with clear acceptance criteria is
+eligible for `ready` while its completion is honestly `unverified`, because the absence of an
+implementation is the reason to implement it, not a reason to request more information.
+
+The opposite mistakes stay blocked. `unverified` completion does not make an unclear requirement
+sufficient, does not prove that existing behaviour is irrelevant, and does not override partial
+evidence. A criterion marked `partially-verified` or `verified` lowers an overall claim of
+`unverified` to `partial`, so mixed work cannot be treated as greenfield. A completion claim with no
+criterion entries is not verified completion. When the assessment claims an existing implementation
+without complete criterion-level evidence, when relevance is `unclear`, when a verified completion
+contradicts an absent-feature relevance, or when exploration stopped before the evidence was
+exhausted, the result is `assessment-inconclusive`, never `ready`.
+
+`requirements.sufficient` is the agent's summary, but it is never trusted over conflicting evidence. A
+non-empty `ambiguities` or `missingDecisions` entry is blocking and keeps the result out of `ready`,
+even when the summary says `sufficient: true`; that combination is inconsistent structured evidence,
+so the requirement dimension is treated conservatively as blocking and a limitation is recorded.
+`sufficient: false` with empty lists also blocks. Optional, out-of-scope or "future work" questions
+belong in `unresolvedQuestions`, which never blocks readiness. Contradictions, incomplete requirement
+extraction and missing authorization remain blockers regardless of the summary.
+
 ## Outcomes
 
 `ready`, `needs-decomposition`, `already-implemented`, `partially-implemented`, `superseded`,
@@ -167,7 +194,16 @@ Precedence, after deterministic exclusion and triage routing:
 8. contradictory requirements → `assessment-inconclusive`; missing decisions or ambiguity →
    `needs-info`;
 9. oversized, or large without a justification → `needs-decomposition`;
-10. otherwise `ready`.
+10. `ready` unless relevance is `uncertain`, a claimed implementation lacks complete
+    criterion-level evidence, verified completion contradicts an absent-feature relevance, or
+    exploration was exhausted; each of those is `assessment-inconclusive`.
+
+An `unverified` completion is not itself a step in this list. It is the honest state of a feature
+that does not exist yet and may still be `ready` when every other condition is satisfied.
+
+A pull request covers the issue only when its title or body names that exact issue number, or GitHub
+records it as a closing reference. GitHub's `#<number>` search is fuzzy and can return unrelated
+pull requests; an unrelated open PR is not an `already-in-progress` result.
 
 Deterministic routing wins over agent judgment for Wayfinder/wontfix, needs-triage, needs-info,
 ready-for-human, open PRs, active runs and explicit open dependencies. Missing labels are not proof
@@ -183,7 +219,7 @@ with authority, confirmed dependencies, potential conflicts, `dimensions`, `comp
 model usage, stronger review status, limitations and unresolved questions.
 
 Downstream workflows must compare `baseSha`, `issueUpdatedAt` and `issueRevision` before trusting an
-assessment. `assess-v7.ts` exports `isAssessmentStale` for that check.
+assessment. `assess-v9.ts` exports `isAssessmentStale` for that check.
 
 ## Read-only guarantees
 
@@ -193,6 +229,28 @@ agent brief forbids writes and local project checks. Live validation compares th
 `updatedAt` before and after.
 
 ## Validation
+
+The readiness correction was validated read-only on `aylesim/issue-implement-probe` issue
+[#11](https://github.com/aylesim/issue-implement-probe/issues/11) at base
+`7d56f7165eadf86cc8409053ce19c5fed2f95da1` on 2026-12-01. The issue asks for a new `truncateText`
+helper with eight explicit acceptance criteria; the helper is absent from `src/`. Run
+`1ae0f19176e261366141db1a3e6da72a` executed `issue-assess@9` in 59s (54s assessment, nine reported
+tool calls) with the primary profile `commandcode/deepseek/deepseek-v4.1-flash`, one attempt, no
+strong review and no limitations. It extracted all eight original criteria, recorded eight
+criterion-level rows (all `unverified`), confirmed relevance `necessary`, completion `unverified`,
+requirements `sufficient`, no open PR or dependency, and returned `ready` with high confidence. The
+optional barrel question appeared only in `unresolvedQuestions`, with `ambiguities` and
+`missingDecisions` empty. The same result satisfies `issue-implement`'s eligibility gate
+(`eligible: true`, no blockers) without fabricated completion evidence.
+
+Two earlier runs against the same fixture exposed defects that the deterministic tests now cover.
+Run `da7e21b8b3be49df1a14926609ae287b` returned `already-in-progress` because GitHub's fuzzy `#11`
+search returned the unrelated open PR #10; PRs now count only when their title/body names the exact
+issue or GitHub records a closing reference. Run `adf1a45ed8fa8f0e4d5929e2e9c4dbb1` returned
+`needs-info` because the agent listed optional scope questions in `ambiguities` and
+`missingDecisions` while declaring `requirements.sufficient: true`. The brief now sends optional
+questions to `unresolvedQuestions`, and a non-empty blocking list is treated as authoritative rather
+than erased by the summary.
 
 Validated read-only against `aylesim/ContextNetwork` at base `b5df2e74`, 2026-11-28, DeepSeek via
 OpenCode, 20-minute timeout and 80 advisory tool calls:
@@ -210,11 +268,22 @@ OpenCode, 20-minute timeout and 80 advisory tool calls:
 
 ## Composition
 
-Version 8 is the same body as version 7 with one change: active runs of `issue-assess` and
-`issue-decompose` no longer count as an implementation run covering the issue. Without that,
-`issue-decompose` invoking `issue-assess` on the same issue would receive a false
-`already-in-progress` result from its own parent run. Version 7 is kept unchanged so every stored
-journal still replays.
+Version 8 keeps version 7's structure but applies the corrected readiness contract: an honestly
+unverified completion is compatible with `ready` when the requirements are sufficient and the
+feature is absent, the `requirements.sufficient` summary governs the detail lists, and a pull
+request covers the issue only when it names it. Version 8 also ignores active runs of
+`issue-assess` and `issue-decompose`, so a decomposition can invoke it without a false
+`already-in-progress` result from its own parent run. Version 7 keeps the previous readiness rule
+(`unverified` completion → `needs-info`), the original treatment of every listed ambiguity or
+missing decision as blocking, and the original criterion-level completion normalization through
+explicit legacy options, so every stored journal replays its original decision.
+
+Version 9 shares version 8's corrected body and is the canonical current definition. It has its
+own entry path so the loader registers a new `(name, version)` without redefining version 8.
+Because the body module is shared, a server process that already cached the pre-correction
+definition still needs a restart before it sees the corrected body; the live validation used a
+fresh server process. `issue-implement` continues to invoke version 8, so both versions use the
+same corrected body.
 
 ## Limitations
 
