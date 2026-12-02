@@ -234,22 +234,23 @@ The readiness correction was validated read-only on `aylesim/issue-implement-pro
 [#11](https://github.com/aylesim/issue-implement-probe/issues/11) at base
 `7d56f7165eadf86cc8409053ce19c5fed2f95da1` on 2026-12-01. The issue asks for a new `truncateText`
 helper with eight explicit acceptance criteria; the helper is absent from `src/`. Run
-`147554246390aab0294be02a6d9881b9` executed `issue-assess@9` in 42s (38s assessment, five reported
+`1ae0f19176e261366141db1a3e6da72a` executed `issue-assess@9` in 59s (54s assessment, nine reported
 tool calls) with the primary profile `commandcode/deepseek/deepseek-v4.1-flash`, one attempt, no
-strong review and no limitations. It extracted all eight original criteria, recorded ten
+strong review and no limitations. It extracted all eight original criteria, recorded eight
 criterion-level rows (all `unverified`), confirmed relevance `necessary`, completion `unverified`,
 requirements `sufficient`, no open PR or dependency, and returned `ready` with high confidence. The
-same result satisfies `issue-implement`'s eligibility gate (`eligible: true`, no blockers) without
-fabricated completion evidence.
+optional barrel question appeared only in `unresolvedQuestions`, with `ambiguities` and
+`missingDecisions` empty. The same result satisfies `issue-implement`'s eligibility gate
+(`eligible: true`, no blockers) without fabricated completion evidence.
 
 Two earlier runs against the same fixture exposed defects that the deterministic tests now cover.
 Run `da7e21b8b3be49df1a14926609ae287b` returned `already-in-progress` because GitHub's fuzzy `#11`
 search returned the unrelated open PR #10; PRs now count only when their title/body names the exact
 issue or GitHub records a closing reference. Run `adf1a45ed8fa8f0e4d5929e2e9c4dbb1` returned
 `needs-info` because the agent listed optional scope questions in `ambiguities` and
-`missingDecisions` while declaring `requirements.sufficient: true`; the sufficiency summary is now
-authoritative for those detail lists, and the brief tells the agent to reserve blocking items for
-them.
+`missingDecisions` while declaring `requirements.sufficient: true`. The brief now sends optional
+questions to `unresolvedQuestions`, and a non-empty blocking list is treated as authoritative rather
+than erased by the summary.
 
 Validated read-only against `aylesim/ContextNetwork` at base `b5df2e74`, 2026-11-28, DeepSeek via
 OpenCode, 20-minute timeout and 80 advisory tool calls:
