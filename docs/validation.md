@@ -44,7 +44,7 @@ This repository has no remote CI.
 | `codebase-analysis` | one complete run | `primary` exploration, `strong` verification, deterministic report, schema-valid result |
 | `issue-assess` | read-only runs on public and private repositories | routing outcomes, two full assessments, one corrected-readiness run |
 | `issue-decompose` | three read-only previews | two rejections, one accepted plan; nothing published |
-| `issue-implement` | two end-to-end campaigns on a disposable repository | one invalid `ready` (defect), one corrected-build `ready` with real RED → GREEN evidence |
+| `issue-implement` | two end-to-end campaigns on a disposable repository | one invalid `ready` caused by a defect, one corrected-build `ready` with a real RED then GREEN cycle |
 | `pr-prepare` / `pr-merge` | blocked-path probes | readiness and delivery isolation verified; no live successful merge through the current `pr-merge` |
 | `pr-delivery` | child invocation | `pr-prepare` ran as a child and returned its blockers |
 | model policy | three live probes | resolution, payload override, availability fallback, identical-fallback stop |
@@ -145,11 +145,11 @@ Run `60b72ed7f89aea80899cf21c5dda67fb`, 2026-12-01, on a fresh issue with a clea
 acceptance criteria over a new module.
 
 - Reached `ready` with PR #10.
-- Five behavioral groups: three produced real RED → GREEN cycles (`g1`, `g3`, `g4`); two were
-  legitimately `already-passing` (`g2`, `g5`), each recorded after a read-only investigation rather than
-  a manufactured cycle.
+- Five behavioral groups: three produced real RED then GREEN cycles (`g1`, `g3`, `g4`). Two were
+  legitimately `already-passing` (`g2`, `g5`), each recorded after a read-only investigation rather
+  than a manufactured cycle.
 - Every recorded RED and GREEN commit is an ancestor of the delivered head `3f2ee801bc`, and CI ran on
-  each exact SHA — RED failing, GREEN passing.
+  each exact commit. RED failed and GREEN passed.
 - 23 CI executions observed.
 - All model usage was the `primary` profile: **zero** escalations and **zero** availability failures.
 - The remediation commit strengthened the two weakest tests and fixed a real source defect
@@ -169,7 +169,7 @@ Representative group evidence from the earlier run `b2c94a57a3ab22e2f91a60a509fc
   workflow ran a read-only investigation, recorded the behaviour as already implemented, and did not
   manufacture a RED cycle.
 - Produced code: a pure `isStringValue` guard using a captured `String.prototype.valueOf` brand check,
-  so rejecting a value never invokes a method on it — an implementation of a criterion the plan did not
+  so rejecting a value never invokes a method on it. This implemented a criterion the plan did not
   prescribe. Delivered at `7754273d73`; the PR was marked ready only after final verification reported
   every criterion `verified` and all six negative obligations satisfied.
 
@@ -189,13 +189,13 @@ are still corroborated by `b2c94a57a3ab22e2f91a60a509fc52ad` and by the delivere
 
 - `pr-prepare` returned `ready` for the `phase=ready` PR.
 - After rewriting the marker to `phase=incomplete`, both `pr-merge` runs returned `blocked` with
-  `implementation-incomplete:incomplete` — once while the PR was a draft, and again after the draft flag
-  was cleared by hand. The PR stayed open and unmerged.
+  `implementation-incomplete:incomplete`. The first run saw a draft, and the second saw the draft flag
+  cleared by hand. The PR stayed open and unmerged.
 
 #### Fail-closed behaviour observed
 
-- A RED pipeline whose intended test never executed — the fixture's test command could not resolve the
-  file — was rejected as RED evidence and retried rather than implemented.
+- A RED pipeline whose intended test never executed was rejected as RED evidence and retried instead of
+  implemented. The fixture's test command could not resolve the file.
 - An inconclusive assessment was refused before any model call for implementation.
 - A reused worktree left dirty by a cancelled run was refused instead of overwritten.
 - An interrupted run's committed-but-unpushed state was recovered by its attempt marker.
@@ -238,7 +238,7 @@ The post-merge verification and concurrent finalization path was validated on me
 the earlier `pr-delivery` implementation. The refactored, split `pr-merge` reuses that code but has not
 been exercised through a live successful merge.
 
-The correction loop — a live failing PR corrected by an agent-produced change — is exercised by
+The correction loop, meaning a live failing PR corrected by an agent-produced change, is exercised by
 deterministic tests only. Treat it as unvalidated in production until such a run exists.
 
 `pr-prepare` does not run a separate test-only RED commit. Its `tdd` payload key is accepted but no code
