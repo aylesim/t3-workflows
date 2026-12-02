@@ -41,7 +41,9 @@ test("every workflow role resolves through primary or strong", () => {
     "issue-assess",
     "issue-decompose",
     "issue-implement",
+    "issue-triage",
     "pr-prepare",
+    "pr-review",
   ]);
   for (const roles of Object.values(WORKFLOW_ROLES)) {
     for (const profile of Object.values(roles)) {

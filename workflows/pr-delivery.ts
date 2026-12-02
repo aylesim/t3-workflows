@@ -126,6 +126,33 @@ const Payload = Schema.Struct({
       cooldownMinutes: Schema.optional(Schema.Number),
     }),
   ),
+  /**
+   * Blocking findings from an independent `pr-review` for the current head.
+   * CI is usually already green when these arrive, so they are treated as the
+   * first correction input instead of waiting for a CI failure that may never
+   * happen. Omitted by ordinary callers; `pr-delivery` and `issue-delivery`
+   * supply it.
+   */
+  review: Schema.optional(
+    Schema.Struct({
+      reviewedHead: Schema.String,
+      outcome: Schema.String,
+      requirementsFingerprint: Schema.optional(Schema.String),
+      blocking: Schema.Array(
+        Schema.Struct({
+          id: Schema.String,
+          category: Schema.String,
+          requirement: Schema.String,
+          file: Schema.String,
+          line: Schema.optional(Schema.NullOr(Schema.Number)),
+          defect: Schema.String,
+          correction: Schema.String,
+          evidence: Schema.Array(Schema.String),
+        }),
+      ),
+      unresolved: Schema.optional(Schema.Array(Schema.String)),
+    }),
+  ),
 });
 
 const CheckSchema = Schema.Struct({
@@ -772,6 +799,8 @@ function correctionBrief(input: {
   reconsider: boolean;
   redOnly: boolean;
   redEvidence?: string;
+  /** Blocking findings from an independent pr-review, when this correction answers one. */
+  review?: CorrectionReviewInput | null;
 }): string {
   return [
     "You are the CORRECTION step of an autonomous PR delivery workflow. You are a fresh session; you receive the workflow's compact memory, not earlier conversations.",
@@ -788,6 +817,7 @@ function correctionBrief(input: {
     input.objective ? `\nCaller objective: ${input.objective}` : "",
     input.criteria?.length ? `\nAcceptance criteria:\n${input.criteria.map((line) => `- ${line}`).join("\n")}` : "",
     "",
+    input.review ? reviewBrief(input.review) : "",
     "## Current CI evidence (authoritative)",
     `State: ${input.observation.state}; evidence: ${input.observation.evidence}; head: ${input.observation.head}`,
     `Expected CI checks: ${input.observation.authority.expected.join(", ") || "(none reported)"}`,
@@ -803,9 +833,11 @@ function correctionBrief(input: {
     "Use diagnosing-bugs for substantive or unclear failures. Use tdd when the change alters observable behaviour or needs regression coverage. In skills[], report `verified` only if the provider's skill tool loaded it, `reported` if you read SKILL.md yourself, `unavailable` otherwise.",
     "",
     "## Your job",
-    input.reconsider
-      ? "The workflow detected stagnation. Reconsider from first principles, challenge previous hypotheses and do not repeat a disproven approach without new evidence."
-      : "Form one evidence-backed hypothesis and implement the smallest targeted correction.",
+    input.review
+      ? "An independent reviewer found the blocking defects below against this exact head. Address those defects and nothing else. CI may already be green; passing CI is not a rebuttal. Do not change the product contract to make a finding disappear: implement the required behaviour or correct the test so it proves it. If a finding is factually wrong, say so with concrete repository evidence in notes and leave the code unchanged for that finding."
+      : input.reconsider
+        ? "The workflow detected stagnation. Reconsider from first principles, challenge previous hypotheses and do not repeat a disproven approach without new evidence."
+        : "Form one evidence-backed hypothesis and implement the smallest targeted correction.",
     input.redOnly
       ? "TDD RED PHASE: write ONLY a regression test that fails for the current defect. Do not fix it. Set redTest.required=true, redTest.only=true and redTest.expectedFailure to the assertion or test name the CI check should report."
       : "",
@@ -830,6 +862,47 @@ function correctionBrief(input: {
     "",
     "Return: hypothesis, evidence, changes, expectedEffect, skills, documentation, redTest, notes.",
   ].filter(Boolean).join("\n");
+}
+
+/** The compact review evidence a correction session needs. Never the transcript. */
+export interface CorrectionReviewInput {
+  reviewedHead: string;
+  outcome: string;
+  requirementsFingerprint: string;
+  blocking: Array<{
+    id: string;
+    category: string;
+    requirement: string;
+    file: string;
+    line: number | null;
+    defect: string;
+    correction: string;
+    evidence: string[];
+  }>;
+  unresolved: string[];
+}
+
+function reviewBrief(review: CorrectionReviewInput): string {
+  return [
+    "## Independent review findings (blocking)",
+    `Reviewed head: ${review.reviewedHead}`,
+    `Review outcome: ${review.outcome}`,
+    `Requirements digest: ${review.requirementsFingerprint}`,
+    ...review.blocking.map((finding) =>
+      [
+        `### ${finding.id} — ${finding.category} (blocking)`,
+        `Requirement or invariant: ${finding.requirement}`,
+        `Location: ${finding.file}${finding.line ? `:${finding.line}` : ""}`,
+        `Defect: ${finding.defect}`,
+        `Required correction: ${finding.correction}`,
+        finding.evidence.length ? `Evidence:\n${finding.evidence.map((line) => `- ${line}`).join("\n")}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    ),
+    review.unresolved.length ? `Unresolved obligations:\n${review.unresolved.map((line) => `- ${line}`).join("\n")}` : "",
+    "",
+  ].join("\n");
 }
 
 function diagnosisBrief(input: {
@@ -1632,6 +1705,191 @@ const prepareWorkflow = workflow(
 
     if (initialPr.state === "MERGED") {
       return blocked(["pull-request-already-merged"]);
+    }
+
+    // A review-only correction runs before CI observation. CI is often already
+    // green when an independent review rejects a head, so waiting for a failure
+    // that may never appear would waste a whole CI cycle. The findings are the
+    // evidence for this round, and the result never becomes `ready` for the old
+    // head: the correction moves the head, and the loop re-observes it.
+    if (
+      payload.review &&
+      payload.review.blocking.length > 0 &&
+      payload.review.reviewedHead === currentHead
+    ) {
+      if (corrections >= plan.corrections) return blocked(["correction-budget-exhausted"], "budget-exhausted");
+      const owner = yield* owned("review-correction");
+      if (!owner.owned) return blocked([`lock-lost:${owner.holder}`]);
+      const reviewInput: CorrectionReviewInput = {
+        reviewedHead: payload.review.reviewedHead,
+        outcome: payload.review.outcome,
+        requirementsFingerprint: payload.review.requirementsFingerprint ?? "",
+        blocking: payload.review.blocking.map((finding: any) => ({
+          id: String(finding.id),
+          category: String(finding.category),
+          requirement: String(finding.requirement),
+          file: String(finding.file),
+          line: finding.line ?? null,
+          defect: String(finding.defect),
+          correction: String(finding.correction),
+          evidence: Array.isArray(finding.evidence) ? finding.evidence.map(String) : [],
+        })),
+        unresolved: payload.review.unresolved ?? [],
+      };
+      const correction = yield* agentWithFallback({
+        agent,
+        name: "review-correct",
+        role: "correction",
+        model: resolved.correction,
+        options: {
+          project: worktree.path,
+          runtimeMode: plan.runtimeMode,
+          timeout: plan.agentTimeout,
+          title: `PR #${payload.pullRequest}: address review findings`,
+          returns: AgentOutput,
+          brief: correctionBrief({
+            repository: payload.repository,
+            number: payload.pullRequest,
+            title: initialPr.title,
+            body: initialPr.body,
+            objective: payload.objective,
+            criteria: payload.acceptanceCriteria,
+            worktree: worktree.path,
+            head: currentHead,
+            base,
+            // CI has not been observed for this round: the review, not a failure,
+            // is the input. Passing green CI is not a rebuttal to a finding.
+            observation: {
+              head: currentHead,
+              base,
+              state: "unknown",
+              checks: [],
+              failures: [],
+              tests: [],
+              testsComplete: false,
+              apiOk: false,
+              authority: emptyAuthority(),
+              requirements: { protection: "unknown", reviewsRequired: "unknown" },
+              infrastructure: false,
+              evidence: "missing",
+              observedAt: "",
+            },
+            history: historyBrief([...history.attempts, ...currentAttempts]),
+            skills: [skills.diagnosingBugs, skills.tdd],
+            diagnosis: null,
+            reconsider: false,
+            redOnly: false,
+            review: reviewInput,
+          }),
+        },
+        beforeFallback: ({ attempt }) =>
+          Effect.gen(function* () {
+            const changes = yield* step(
+              `review-correct-reconcile-${attempt}`,
+              { returns: DiffSchema },
+              io(() => attemptDiff(worktree.path, currentHead)),
+            );
+            if (changes.headMoved) {
+              return { safe: false, detail: "the failed session moved HEAD; reconcile the worktree before retrying" };
+            }
+            if (changes.files.length > 0) {
+              return { safe: false, detail: `the failed session left ${changes.files.length} changed file(s)` };
+            }
+            return { safe: true, detail: "" };
+          }),
+      });
+      models.push(...correction.attempts);
+      if (correction.outcome === "failed") {
+        for (const attempt of correction.attempts.filter((item: any) => !item.used)) {
+          availabilityFailures.push({
+            role: "correction",
+            model: attempt.model,
+            reason: attempt.reason ?? correction.reason,
+          });
+        }
+        const blockers = [`correction-model-unavailable: ${correction.reason}`];
+        if (correction.fallbackBlocked) blockers.push(`fallback-blocked: ${correction.fallbackBlocked.detail}`);
+        return blocked(blockers);
+      }
+      const claimed = noteSkillClaims(correction.value.skills, [skills.diagnosingBugs, skills.tdd]);
+      skillsSeen.push(...claimed);
+      if (correction.value.documentation.required) {
+        documentationRequired = true;
+        documentationAccepted = correction.value.documentation.reviewed;
+      }
+      const reviewDiff = yield* step("review-correct-diff", { returns: DiffSchema }, io(() =>
+        attemptDiff(worktree.path, currentHead),
+      ));
+      if (reviewDiff.headMoved) return blocked(["agent-moved-head"]);
+      allChangedFiles = [...new Set([...allChangedFiles, ...reviewDiff.files])];
+      allChanges.push(...correction.value.changes);
+      if (!reviewDiff.files.length && correction.value.changes.length === 0) {
+        // An unchanged head cannot resolve a blocking finding. Say so instead of
+        // letting the caller believe the observation was addressed.
+        return blocked([
+          "review-findings-unaddressed",
+          ...reviewInput.blocking.map((finding) => `review-finding:${finding.id}:${finding.category}`),
+        ]);
+      }
+      const beforePush = yield* owned("review-before-push");
+      if (!beforePush.owned) return blocked([`lock-lost:${beforePush.holder}`]);
+      yield* step("review-correct-pending", { returns: WrittenSchema }, writeAttemptStep(payload, {
+        id: `${run.id}-review`,
+        runId: run.id,
+        round,
+        kind: "correction",
+        agent: {
+          role: "correction",
+          instanceId: correction.model.instanceId,
+          model: correction.model.model,
+          threadId: correction.thread?.threadId ?? "",
+          hypothesis: correction.value.hypothesis,
+          changes: correction.value.changes,
+          expectedEffect: correction.value.expectedEffect,
+          skills: claimed,
+          documentation: correction.value.documentation,
+          notes: correction.value.notes,
+        },
+        diagnosis: null,
+        headBefore: currentHead,
+        headAfter: null,
+        pushed: false,
+        changedFiles: reviewDiff.files,
+        attemptFingerprint: reviewDiff.fingerprint,
+        attemptPatch: reviewDiff.patch,
+        before: null,
+        after: null,
+        classification: null,
+        meaningfulChanges: true,
+        redEvidence: null,
+        notes: ["independent review findings"],
+      }));
+      const push = yield* step("review-correct-push", { returns: PushSchema }, io(() =>
+        commitAndPush({
+          worktree: worktree.path,
+          mainPath: worktree.mainPath,
+          branch: initialPr.headRefName,
+          headBefore: currentHead,
+          marker: `PR-Delivery-Attempt: ${run.id}/review`,
+          message: `fix: address review findings on PR #${payload.pullRequest}`,
+        }),
+      ));
+      if (!push.ok) return blocked([`push-failed: ${push.reason}`]);
+      corrections += 1;
+      currentHead = push.head;
+      lastObserved = null;
+      finalObservation = null;
+      awaitingResult = false;
+      awaitingAttemptId = null;
+      ciDeadline = 0;
+      round += 1;
+      poll = 0;
+      yield* step("review-correct-state", { returns: OkSchema }, recordStateStep(payload, {
+        stagnation: 0,
+        episodeDiagnosed: false,
+        head: currentHead,
+        base,
+      }));
     }
 
     while (true) {
