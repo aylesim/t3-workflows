@@ -1761,7 +1761,7 @@ function budgetStep(input: {
 // Workflow.
 // ---------------------------------------------------------------------------
 
-export default workflow(
+export const implementationWorkflow = workflow(
   "issue-implement",
   {
     version: 1,
@@ -4134,3 +4134,5 @@ function redSupportOf(testsValue: any, changed: string[]): string[] {
   const declared: string[] = Array.isArray(testsValue.supportFiles) ? testsValue.supportFiles : [];
   return declared.filter((file) => changed.includes(file));
 }
+
+export default implementationWorkflow;
