@@ -1044,6 +1044,7 @@ function planningBrief(input: {
         .join(", ") || "none"
     }`,
     `- Open sub-issues: ${(input.parent?.openChildren ?? []).map((child: any) => `#${child.number}`).join(", ") || "none"}`,
+    "- The parent records how the work was decomposed; it is not a dependency. The target issue is the authoritative implementation scope: parent and sibling requirements are context and never expand it.",
     "",
     "## Repository documentation and decisions",
     docsBrief(input.docs),
