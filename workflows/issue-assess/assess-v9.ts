@@ -274,16 +274,19 @@ export function deriveDimensions(input: {
     : a?.relevance?.status === "superseded" ? "superseded"
     : a?.relevance?.status === "unclear" ? "uncertain" : "necessary";
   const contradictory = (a?.requirements?.contradictions?.length ?? 0) > 0;
-  // `requirements.sufficient` is the agent's summary of whether implementation
-  // can proceed. The detail arrays may legitimately contain optional or
-  // non-blocking notes; only treat them as gates when the summary does not say
-  // the requirements are sufficient. Missing detail (undefined) stays
-  // conservative. Version 7 keeps the original list-must-be-empty rule.
+  // Requirement sufficiency is judged from evidence, not from a summary that
+  // contradicts it. A blocking ambiguity or missing decision is captured in
+  // `ambiguities`/`missingDecisions`; optional, non-blocking questions belong in
+  // `unresolvedQuestions` and never appear here. When a list is non-empty the
+  // structured evidence is inconsistent with `sufficient: true`, so the
+  // assessment stays conservatively not-ready instead of trusting the summary.
+  // `sufficient: false` remains a blocking signal even with empty lists. Version
+  // 7 applies the same list rule and adds no extra summary check.
   const sufficient = a?.requirements?.sufficient;
   const humanDecision = input.legacyRequirementLists
     ? (a?.requirements?.missingDecisions?.length ?? 0) > 0 || input.routing.outcome === "requires-human"
     : input.routing.outcome === "requires-human" ||
-      (sufficient !== true && (a?.requirements?.missingDecisions?.length ?? 0) > 0);
+      (a?.requirements?.missingDecisions?.length ?? 0) > 0;
   const completionAttention =
     input.completionOverall === "partial" ||
     input.completionOverall === "contradicted" ||
@@ -292,7 +295,7 @@ export function deriveDimensions(input: {
     ? (a?.requirements?.ambiguities?.length ?? 0) > 0 || completionAttention || input.requirementsExtraction !== "complete"
     : input.requirementsExtraction !== "complete" ||
       sufficient === false ||
-      (sufficient !== true && (a?.requirements?.ambiguities?.length ?? 0) > 0) ||
+      (a?.requirements?.ambiguities?.length ?? 0) > 0 ||
       completionAttention;
   const requirementsStatus = contradictory ? "contradictory" : humanDecision ? "requires-human-decision" : ambiguous ? "ambiguous" : "sufficient";
   const size = a?.granularity?.size === "small" ? "appropriate" : a?.granularity?.size === "medium" ? "appropriate" : a?.granularity?.size === "large" ? "large" : a?.granularity?.size === "oversized" ? "oversized" : "appropriate";

@@ -389,20 +389,73 @@ test("version 7 keeps its original list and completion normalization", () => {
   assert.equal(effectiveCompletion(partlyBuilt, 1), "partial");
 });
 
-test("optional questions do not block a sufficiently specified new feature", () => {
+test("optional unresolved questions never block a sufficiently specified new feature", () => {
   const clear = assessment({
     requirements: {
       sufficient: true,
       acceptanceCriteria: [],
-      ambiguities: ["Optional: a future barrel could re-export the helper."],
+      ambiguities: [],
       contradictions: [],
-      missingDecisions: ["None blocking. Only optional scope questions remain."],
+      missingDecisions: [],
     },
+    unresolvedQuestions: [
+      "Optional: should truncateText be re-exported from a shared entry point?",
+      "Optional: should a future barrel expose every helper?",
+    ],
     completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
   });
   const result = currentOutcome(clear);
   assert.equal(result.dimensions.requirements.status, "sufficient");
   assert.equal(result.decided.outcome, "ready");
+});
+
+test("a sufficient summary cannot silently override a genuine missing human decision", () => {
+  const decision = assessment({
+    requirements: {
+      sufficient: true,
+      acceptanceCriteria: [],
+      ambiguities: [],
+      contradictions: [],
+      missingDecisions: ["Choose whether drafts are shared or private before implementing."],
+    },
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  const result = currentOutcome(decision);
+  assert.equal(result.dimensions.requirements.status, "requires-human-decision");
+  assert.equal(result.decided.outcome, "needs-info");
+  assert.match(result.dimensions.execution.blockers.join(","), /human-decision/);
+});
+
+test("a sufficient summary cannot silently override a genuine blocking ambiguity", () => {
+  const blocking = assessment({
+    requirements: {
+      sufficient: true,
+      acceptanceCriteria: [],
+      ambiguities: ["Blocking: the issue does not state whether drafts are shared or private."],
+      contradictions: [],
+      missingDecisions: [],
+    },
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  const result = currentOutcome(blocking);
+  assert.equal(result.dimensions.requirements.status, "ambiguous");
+  assert.equal(result.decided.outcome, "needs-info");
+});
+
+test("a sufficient summary with contradictory requirement evidence is not ready", () => {
+  const contradictory = assessment({
+    requirements: {
+      sufficient: true,
+      acceptanceCriteria: [],
+      ambiguities: [],
+      contradictions: ["The issue promises a signed measurement that never ran."],
+      missingDecisions: [],
+    },
+    completion: { criteria: [], overall: "unverified", authorizationEvidence: [] },
+  });
+  const result = currentOutcome(contradictory);
+  assert.equal(result.dimensions.requirements.status, "contradictory");
+  assert.equal(result.decided.outcome, "assessment-inconclusive");
 });
 
 test("a missing sufficiency summary keeps listed ambiguities conservative", () => {

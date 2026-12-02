@@ -167,12 +167,13 @@ without complete criterion-level evidence, when relevance is `unclear`, when a v
 contradicts an absent-feature relevance, or when exploration stopped before the evidence was
 exhausted, the result is `assessment-inconclusive`, never `ready`.
 
-`requirements.sufficient` is the agent's summary of whether implementation can proceed. The
-`ambiguities` and `missingDecisions` arrays carry detail, including optional or non-blocking
-questions; they gate readiness only when `sufficient` is false or absent. Blocking questions belong
-in those arrays with `sufficient: false`, and purely optional questions belong in
-`unresolvedQuestions`. Contradictions, incomplete requirement extraction and missing authorization
-remain blockers regardless of the summary.
+`requirements.sufficient` is the agent's summary, but it is never trusted over conflicting evidence. A
+non-empty `ambiguities` or `missingDecisions` entry is blocking and keeps the result out of `ready`,
+even when the summary says `sufficient: true`; that combination is inconsistent structured evidence,
+so the requirement dimension is treated conservatively as blocking and a limitation is recorded.
+`sufficient: false` with empty lists also blocks. Optional, out-of-scope or "future work" questions
+belong in `unresolvedQuestions`, which never blocks readiness. Contradictions, incomplete requirement
+extraction and missing authorization remain blockers regardless of the summary.
 
 ## Outcomes
 

@@ -430,7 +430,7 @@ function assessmentBrief(input: {
     "",
     "## Required assessment",
     "Assess relevance, requirements, dependencies, granularity and verification feasibility. Use concrete repository evidence and cite paths or source references.",
-    "Set requirements.sufficient to true only when implementation can proceed without a human product decision. Put a blocking ambiguity or missing decision in requirements.ambiguities or requirements.missingDecisions and set sufficient to false; put optional, non-blocking questions in unresolvedQuestions instead. A non-empty detail list does not override an explicit sufficient summary, so keep the summary honest.",
+    "Set requirements.sufficient to true only when implementation can proceed without a human product decision. Every entry you put in requirements.ambiguities or requirements.missingDecisions is treated as blocking and prevents readiness, so list only genuine blockers there. Put optional, non-blocking or out-of-scope-for-now questions in unresolvedQuestions instead; that field never blocks readiness. A blocking ambiguity or missing decision and sufficient: true are contradictory: if a human must decide before implementation, set sufficient to false and record it in missingDecisions.",
     "Do not declare the issue implemented merely because related code or tests exist. Do not invent product requirements or override accepted decisions. Distinguish observed facts from judgments.",
     "A ready recommendation must mean one fresh inexpensive coding session can implement, test and review a coherent vertical slice.",
     "If decomposition is recommended, give structured slices with sequencing but do not create sub-issues.",
@@ -662,6 +662,15 @@ export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRu
         if (completionOverall !== assessment.completion.overall) {
           limitations.push(
             `Criterion-level evidence lowered the declared completion (${assessment.completion.overall} -> ${completionOverall}).`,
+          );
+        }
+        if (
+          readinessRules === "current" &&
+          assessment.requirements.sufficient === true &&
+          (assessment.requirements.ambiguities.length > 0 || assessment.requirements.missingDecisions.length > 0)
+        ) {
+          limitations.push(
+            "The assessment declared requirements insufficient despite listing no blocking item, or the reverse; the structured evidence is inconsistent, so the requirement dimension is treated conservatively as blocking.",
           );
         }
         if (dimensions.decomposition.recommended && dimensions.decomposition.slices.length === 0) {
