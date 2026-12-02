@@ -66,7 +66,7 @@ availability failures (rate limit, quota, model access, unreachable provider, or
 before completing), never for an invalid plan, failed validation, a timeout or output that did not
 match the schema. The list is finite; an identical fallback is one bounded retry. The result's
 `models` array records every attempt, its failure reason and the model that actually ran. See the
-[model configuration](../README.md#model-configuration) section. `publication.mode` is `"publish"`
+[model policy](../README.md#model-policy) section. `publication.mode` is `"publish"`
 by default; `"preview"` runs the whole decomposition and validation without any GitHub mutation.
 
 `publication.inheritLabels` replaces the default inheritance. By default, parent labels that are not
@@ -276,7 +276,8 @@ typed outcomes. Run:
 node --test --experimental-strip-types tests/issue-decompose.test.ts
 ```
 
-34 focused tests pass; the full repository suite is 91/91.
+34 focused tests pass. The full suite, including every workflow, is 239 tests; see
+[`validation.md`](validation.md).
 
 Live read-only previews against `aylesim/ContextNetwork` issue #143 at base
 `b5df2e7405bc14651e3c5577db6c4471783d15dc`:

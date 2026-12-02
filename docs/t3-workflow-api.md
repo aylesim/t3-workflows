@@ -245,14 +245,15 @@ installed `app.asar`, in addition to the official authoring skill:
 
 ## Repository-specific decisions
 
-- `~/.t3/workflows` is a **directory symlink** to `workflows/`. T3 watches that path, so edits and
-  new files in the repository are hot-reloaded with no copy or sync process.
+- `~/.t3/workflows` is a **directory symlink** to `workflows/`. T3 watches that path, so new files are
+discovered with no copy or sync process. In-place edits to an already loaded body are not reliable;
+see the reload caveat below.
 - A per-file symlink is not sufficient: the workflow runtime watches the default directory, not the
   symlink targets. Editing a linked file was tested and produced no watcher event, so T3 kept the
   previous body. Replacing the default directory with a symlink makes the watched directory the
   repository itself.
 - T3 must be restarted once after creating or changing the directory symlink so its watcher binds to
-  the new target. Later edits need no restart.
+  the new target. Later *new* files need no restart; an in-place edit of a loaded body usually does.
 - **Reload caveat observed on 2026-11-28 (build `0.1.14-nightly.20261128.5385`).** Editing a file
   in place did not replace the running body, and deleting it did not remove the definition while the
   server kept its last good version (observed by editing a file from version 3 to 4 and still seeing

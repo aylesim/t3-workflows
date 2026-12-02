@@ -1,610 +1,174 @@
-<a id="readme-top"></a>
+<img src="docs/assets/mark.svg" width="92" height="61" alt="T3 Workflows: one procedure that branches and reconverges">
 
-# T3 workflows
+# T3 Workflows
 
-[![T3 Code workflows](https://img.shields.io/badge/T3_Code-durable_workflows-8b5cf6?style=flat-square)](https://t3.codes)
-[![TypeScript](https://img.shields.io/badge/TypeScript-workflows-3178c6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Workflow count](https://img.shields.io/badge/workflows-4-22c55e?style=flat-square)](#what-is-in-the-box)
-[![GitHub stars](https://img.shields.io/github/stars/aylesim/t3-workflows?style=flat-square&logo=github)](https://github.com/aylesim/t3-workflows/stargazers)
+**Software engineering, encoded.**
 
-A personal collection of executable software engineering workflows for T3 Code.
+Durable, composable workflows for [T3 Code](https://t3.codes). Each workflow encodes one engineering
+procedure — assess an issue, decompose it, implement it, deliver a pull request — as a TypeScript
+program on T3's native workflow engine. Deterministic steps own the procedure; language models handle
+only the parts that require judgment.
 
-Instead of asking AI agents to remember complex procedural instructions, these workflows encode the procedure in TypeScript and delegate only the tasks that require intelligence to language models.
+[![Workflows](https://img.shields.io/badge/workflows-7-52525b?style=flat-square)](#workflows)
+[![TypeScript](https://img.shields.io/badge/TypeScript-erasable-3178c6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![T3 Code](https://img.shields.io/badge/T3%20Code-native%20workflows-7c3aed?style=flat-square)](https://t3.codes)
 
-Designed around four principles:
+A procedural prompt asks a model to remember how work is done: which checks come first, what counts as
+evidence, when to stop. That memory is fragile, unauditable and different on every run. Here the
+procedure lives in code. The model receives one bounded question, returns typed data, and the workflow
+decides what happens next.
 
-- **Deterministic orchestration:** code controls the procedure, not the model.
-- **Cost-efficient execution:** inexpensive models handle routine work; frontier models intervene when necessary.
-- **Persistent memory, fresh sessions:** agents retain relevant knowledge without accumulating conversation history.
-- **Evidence-driven decisions:** progress is measured through independently verified results.
+That changes three things in practice:
 
-Built on T3's native durable workflow engine and inspired by Matt Pocock's engineering methodology.
+- **Handoffs are typed.** A model's output is validated against a schema before a later step can use
+  it. Evidence is a field, not a paragraph someone hopes survived the conversation.
+- **Progress is durable.** Every named step is journaled. A restart, a wake from a durable sleep or a
+  redeploy replays stored results instead of repeating side effects.
+- **Model choice is configuration.** Workflows name `primary` and `strong`, never a provider. Provider
+  availability fallbacks are bounded and recorded; the workflow body stays unchanged.
 
-No custom orchestration engine. No external memory service. No prompt-only automation.
+[At a glance](#the-system-at-a-glance) · [Workflows](#workflows) · [Quick start](#quick-start) ·
+[How they work](#how-the-workflows-work) · [Architecture](#architecture) · [Model policy](#model-policy) ·
+[Safety](#verification-and-safety) · [Validation](#validation) · [Limitations](#limitations) ·
+[Docs](#documentation-and-development)
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+---
 
-<details>
-  <summary>Table of Contents</summary>
-  <ol>
-    <li><a href="#why-this-exists">Why this exists</a></li>
-    <li><a href="#what-is-in-the-box">What is in the box</a></li>
-    <li><a href="#workflow-graphs">Workflow graphs</a>
-      <ul>
-        <li><a href="#codebase-analysis-graph">codebase-analysis</a></li>
-        <li><a href="#issue-assess-graph">issue-assess</a></li>
-        <li><a href="#issue-decompose-graph">issue-decompose</a></li>
-        <li><a href="#issue-implement-graph">issue-implement</a></li>
-        <li><a href="#pr-prepare-at-a-glance">pr-prepare</a></li>
-        <li><a href="#pr-merge-graph">pr-merge</a></li>
-        <li><a href="#pr-delivery-composition">pr-delivery</a></li>
-        <li><a href="#progress-and-stagnation">Progress and stagnation</a></li>
-      </ul>
-    </li>
-    <li><a href="#architecture">Architecture</a></li>
-    <li><a href="#model-configuration">Model configuration</a></li>
-    <li><a href="#repository-layout">Repository layout</a></li>
-    <li><a href="#getting-started">Getting started</a>
-      <ul>
-        <li><a href="#prerequisites">Prerequisites</a></li>
-        <li><a href="#connect-the-repository-to-t3">Connect the repository to T3</a></li>
-        <li><a href="#start-a-run">Start a run</a></li>
-      </ul>
-    </li>
-    <li><a href="#workflows">Workflows</a>
-      <ul>
-        <li><a href="#codebase-analysis">codebase-analysis</a></li>
-        <li><a href="#issue-assess">issue-assess</a></li>
-        <li><a href="#issue-decompose">issue-decompose</a></li>
-        <li><a href="#issue-implement">issue-implement</a></li>
-        <li><a href="#pr-prepare">pr-prepare</a></li>
-        <li><a href="#pr-merge">pr-merge</a></li>
-        <li><a href="#pr-delivery">pr-delivery</a></li>
-      </ul>
-    </li>
-    <li><a href="#development">Development</a></li>
-    <li><a href="#safety-model">Safety model</a></li>
-    <li><a href="#validation-status">Validation status</a></li>
-    <li><a href="#limitations">Limitations</a></li>
-    <li><a href="#documentation">Documentation</a></li>
-    <li><a href="#contributing">Contributing</a></li>
-    <li><a href="#acknowledgments">Acknowledgments</a></li>
-  </ol>
-</details>
+## The system at a glance
 
-## Why this exists
-
-Procedural prompts depend on an agent remembering and following instructions across a long session.
-A workflow moves the procedure into code:
-
-- stages are explicit and ordered;
-- data passed between stages is typed and validated;
-- side effects are journaled, so a restart resumes instead of repeating blindly;
-- a failed stage pauses the run instead of losing the work before it;
-- model choice is configuration, not a hardcoded provider decision.
-
-The result is automation that can be inspected, tested and replayed like software.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-## What is in the box
-
-| Workflow | Purpose | Models | Writes |
-| --- | --- | --- | --- |
-| [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation that passes structured evidence from one model to another. | primary → strong | No |
-| [`issue-assess`](workflows/issue-assess-v9.ts) | Read-only assessment of issue readiness, relevance, dependencies, granularity and criterion-level completion. | primary + strong | No |
-| [`issue-decompose`](workflows/issue-decompose.ts) | Turn an oversized issue into validated, native GitHub sub-issues with dependency edges. | primary + strong | GitHub issues |
-| [`issue-implement`](workflows/issue-implement.ts) | Implement one assessed issue as a TDD procedure and leave a remotely verified PR ready for review. Never merges. | primary, strong only on escalation | Branch, worktree, draft PR |
-| [`pr-prepare`](workflows/pr-delivery.ts) | Bring a PR to a verified, merge-ready state. Never merges. | primary + strong | Worktree only |
-| [`pr-merge`](workflows/pr-delivery.ts) | Deterministically merge a ready PR and verify the integrated commit. No model. | None | GitHub |
-| [`pr-delivery`](workflows/pr-delivery.ts) | Thin composition: `pr-prepare` then `pr-merge`. | primary + strong | Via children |
-
-All workflows accept the target project as payload. Repository and branch come from the input;
-model profiles come from one shared configuration file, and per-run overrides stay data, not
-branching logic. Starting `pr-merge` or `pr-delivery` is the authorization to merge; there is no
-separate merge flag.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-## Workflow graphs
-
-The diagrams describe the implemented control flow. Every step is journaled by T3; completed steps
-return their stored value when a run replays after a restart or a durable wait.
-Purple marks model work, amber marks waits and retries, green marks verified success, and red marks
-blockers or regressions. Graphite cards represent deterministic workflow steps.
-
-### codebase-analysis graph
+Seven workflow families cover the path from a GitHub issue to a verified merge. Each one is
+independently startable; none of them requires the others to have run.
 
 ```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
-flowchart TD
-  A([Project + question]) --> B[Explore repository<br/><b>primary</b>]
-  B --> C[Evidence bundle]
-  C --> D[Verify findings<br/><b>strong</b>]
-  D --> E[Assessment]
-  E --> F[Assemble report]
-  F --> G([Typed answer])
-  classDef input fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
-  classDef agent fill:#1d1925,stroke:#8b5cf6,color:#e9d5ff,stroke-width:1.5px
-  classDef data fill:#171717,stroke:#383838,color:#d4d4d4,stroke-width:1.5px
-  classDef output fill:#171c24,stroke:#60a5fa,color:#bfdbfe,stroke-width:1.5px
-  class A input
-  class B,D agent
-  class C,E data
-  class F output
-  class G output
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
+flowchart TB
+  issue([GitHub issue]) --> assess[issue-assess]
+  assess -->|"needs decomposition"| decompose[issue-decompose]
+  decompose -->|"native sub-issues"| backlog["Backlog"]
+  backlog -.->|"scheduled later"| implement
+  assess -->|"ready"| implement[issue-implement]
+  assess -->|"blocked, needs info,<br/>needs a person"| hold([Wait for a person])
+  implement --> ready(["Review-ready PR<br/>never merged"])
+  ready --> review["Independent review<br/>manual today"]
+  review --> delivery[pr-delivery]
+  delivery --> merged(["Merged"])
+  merged --> verified(["Integrity verified<br/>on the merged commit"])
+  merged --> unverified(["Merged, verification<br/>incomplete"])
+  triage[issue-triage]:::planned -.->|"planned"| assess
+  prreview[pr-review]:::planned -.->|"planned"| delivery
+  classDef step fill:#F4F4F5,stroke:#52525B,color:#18181B,stroke-width:1.5px
+  classDef data fill:#EFF6FF,stroke:#2563EB,color:#0C2D6B,stroke-width:1.5px
+  classDef wait fill:#FFFBEB,stroke:#B45309,color:#451A03,stroke-width:1.5px
+  classDef ok fill:#F0FDF4,stroke:#15803D,color:#052E16,stroke-width:1.5px
+  classDef planned fill:#FAFAFA,stroke:#A1A1AA,color:#52525B,stroke-width:1.5px,stroke-dasharray:4 3
+  class issue,assess,decompose,implement,delivery step
+  class backlog data
+  class hold,review,unverified wait
+  class ready,merged,verified ok
 ```
 
-Both agent steps use `interactionMode: "plan"` and an explicit read-only brief. The workflow never
-writes to the target repository.
+Solid nodes are implemented today. The two dashed nodes are planned and do not exist in this
+repository. `pr-delivery` is the composition used for delivery; `pr-prepare` and `pr-merge` remain
+individually startable, and `codebase-analysis` is an independent read-only investigation that sits
+outside this path entirely.
 
-### issue-assess graph
+Reading the diagram:
 
-```mermaid
-flowchart TD
-  S([Start]) --> C[Read issue + repository]
-  C --> G[Gather bounded context]
-  G --> L[Route labels]
-  L -->|wayfinder / wontfix / needs-*| D[Deterministic outcome]
-  L -->|ready| A[primary assessment]
-  A -->|low confidence| B[strong review]
-  A --> O[Typed result]
-  B --> O
-  D --> O
-```
+- **Nothing merges implicitly.** `issue-implement` stops at a review-ready pull request, and separate
+  independent review is still a human step. Only `pr-merge` — directly or through `pr-delivery` —
+  merges, and starting either one is the merge authorization.
+- **Decomposition feeds a backlog, not a scheduler.** `issue-decompose` creates validated native
+  sub-issues and stops. It never implements them.
+- **Blocked is a real outcome.** Excluded labels, missing decisions, open dependencies and another
+  run's lease all return a typed result instead of guessing.
 
-`issue-assess` never writes to GitHub or the repository, never creates a worktree, and never runs
-target-project checks.
+## Workflows
 
-### issue-decompose graph
+| Workflow | What it does | Models | Writes | Runtime evidence |
+| --- | --- | --- | --- | --- |
+| [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation. One model collects evidence, a stronger one verifies it, code assembles the report. | primary → strong | Nothing | Complete two-model run |
+| [`issue-assess`](workflows/issue-assess-v9.ts) | Read-only readiness assessment over six independent dimensions, with criterion-level completion evidence. | primary, strong on escalation | Nothing | Live read-only runs |
+| [`issue-decompose`](workflows/issue-decompose.ts) | Turns an oversized issue into validated native sub-issues with blocked-by edges. | primary, strong advisory | GitHub issues | Preview runs only |
+| [`issue-implement`](workflows/issue-implement.ts) | Implements one assessed issue as remote TDD and leaves a review-ready PR. Never merges. | primary, strong on escalation | Branch, worktree, draft PR | Full end-to-end runs |
+| [`pr-prepare`](workflows/pr-delivery.ts) | Brings an existing PR to a verified, merge-ready state. Never merges. | primary, strong on stagnation | Branch, worktree | Decision logic only |
+| [`pr-merge`](workflows/pr-delivery.ts) | Deterministically merges a ready PR with an exact expected SHA, then verifies the merged commit. | None | GitHub, worktree | Blocked-path probes |
+| [`pr-delivery`](workflows/pr-delivery.ts) | Thin composition: `pr-prepare`, then `pr-merge` when preparation is ready. | Inherited | Via children | Blocked-path probes |
 
-```mermaid
-flowchart TD
-  S([Start]) --> C[Read issue, sub-issues, decisions]
-  C --> K{Assessment fresh?}
-  K -->|no| A[Invoke issue-assess]
-  K -->|yes| G[Guard: Wayfinder / rejects / completed]
-  A --> G
-  G --> D[primary vertical slices<br/>+ to-tickets method]
-  D --> V{Deterministic validation}
-  V -->|errors| R[One bounded revision] --> V
-  V -->|ok| P[strong review]
-  P --> L[Lease + parent revalidation]
-  L --> I[Create / reuse sub-issues<br/>native parent + blocked-by]
-  I --> X[Verify relationships]
-  X --> O([Typed result])
-```
+All seven accept the target project as payload. Repository, issue and PR come from the input; model
+profiles come from one configuration file outside the repository.
 
-`issue-decompose` only proposes in the model step. GitHub mutations are deterministic, journaled and
-idempotent. A preview mode runs the full decomposition without publishing.
+> **Merging is authorized by invocation.** Starting `pr-merge` or `pr-delivery` means "merge this pull
+> request". There is no separate merge flag and no prepare-only mode in `pr-delivery`. Use `pr-prepare`
+> when you only want a readiness verdict.
 
-### issue-implement graph
+## Quick start
 
-```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
-flowchart TD
-  S([Issue + optional assessment]) --> G{Deterministic pre-gate}
-  G -->|wayfinder / wontfix / blocked / decomposed| X([Typed blocker])
-  G -->|ok| A[issue-assess v8 if stale]
-  A --> E{Eligibility}
-  E -->|inconclusive / oversized| X
-  E -->|ok| L[Issue lease + worktree]
-  L --> P[primary planning]
-  P --> V{Plan validation}
-  V -->|errors| R[One bounded revision] --> V
-  V -->|ok| H{Architectural risk}
-  H -->|evidence-backed| D[strong diagnosis]
-  H -->|routine| T
-  D --> T
-  T[RED: tests only<br/><b>primary</b>] --> RC[Remote CI on exact commit]
-  RC --> RV{Valid RED evidence?}
-  RV -->|undiscovered / unexpected / missing| T
-  RV -->|already passing| V2[Investigate, record verified]
-  RV -->|expected failure| GR[GREEN: implementation<br/><b>primary</b>]
-  GR --> GC[Remote CI on exact commit]
-  GC -->|passing| N{More groups?}
-  GC -->|failure| ST{Progress?}
-  ST -->|no, at threshold| SD[strong diagnosis]
-  ST -->|correct| GR
-  SD --> GR
-  N -->|yes| T
-  N -->|no| FV[Final verification<br/><b>primary</b>, read-only]
-  FV --> FC{Every requirement verified?}
-  FC -->|no, within budget| GR
-  FC -->|yes| PR([Draft PR marked ready])
-  FC -->|mandatory gap remains| IC([Incomplete, draft stays])
-  classDef input fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
-  classDef agent fill:#1d1925,stroke:#8b5cf6,color:#e9d5ff,stroke-width:1.5px
-  classDef det fill:#171717,stroke:#383838,color:#d4d4d4,stroke-width:1.5px
-  classDef wait fill:#211a10,stroke:#f59e0b,color:#fbbf24,stroke-width:1.5px
-  classDef ok fill:#102018,stroke:#22c55e,color:#86efac,stroke-width:1.5px
-  classDef stop fill:#241414,stroke:#ef4444,color:#fca5a5,stroke-width:1.5px
-  class S,PR ok
-  class A,P,T,GR,FV,D,SD agent
-  class G,E,V,H,RC,RV,GC,ST,N,FC det
-  class R,RC,GC wait
-  class X,IC stop
-```
+### Requirements
 
-`issue-implement` is the first workflow that writes code. Ownership is protected by the shared issue
-lease, the shared PR lease and a phase marker in the PR body; `pr-prepare` and `pr-merge` refuse a
-marked PR until its phase is `ready`. The strong profile is a bounded exception path, never a stage:
-an ordinary implementation completes without it.
+- **T3 Code** with **Settings → Labs → Workflows** enabled, and the `t3` CLI it ships with.
+- **Node 22** for the local test suite.
+- A **registered T3 project** for the target repository, plus the provider instance your models use
+  (the examples assume `opencode`).
+- **`gh`**, authenticated, for anything that touches issues or pull requests. CircleCI log retrieval
+  and retries additionally read `CIRCLE_TOKEN` or `~/.circleci/api-token`.
 
-### pr-prepare at a glance
+### 1. Link the workflow directory
 
-```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
-flowchart TD
-  S([Start]) --> I[1 · Initialize]
-  I --> C[2 · Check CI]
-  C -->|code failure| X[3 · Diagnose + correct]
-  X --> C
-  C -->|pending| W[Wait for CI] --> C
-  C -->|infrastructure failure| T[Retry CI] --> C
-  C -->|all checks pass| G[4 · Check merge readiness]
-  G --> F[5 · Finalize delivery]
-  F --> R([Result])
-  classDef start fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
-  classDef verify fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
-  classDef work fill:#1d1925,stroke:#8b5cf6,color:#e9d5ff,stroke-width:1.5px
-  classDef wait fill:#211a10,stroke:#f59e0b,color:#fbbf24,stroke-width:1.5px
-  classDef finish fill:#102018,stroke:#22c55e,color:#86efac,stroke-width:1.5px
-  class S start
-  class I,C,G verify
-  class X work
-  class W,T wait
-  class F,R finish
-```
+T3 watches `~/.t3/workflows` (or a path set by `T3CODE_WORKFLOWS`). Make that path a **directory symlink** to
+this repository's `workflows/`, so the repository is the only source of truth. A per-file symlink is
+not enough: T3 watches the directory, not the link targets.
 
-| Phase | What happens |
-| --- | --- |
-| **Initialize** | Acquire the PR lease, read the PR, prepare the worktree, load memory and resolve skills. |
-| **Inspect CI** | Read the exact head from GitHub check runs and commit statuses, wait for pending results, retry infrastructure failures through the provider adapter. |
-| **Correct** | Classify progress, optionally diagnose, run a fresh primary session, diff and push. |
-| **Merge gate** | Revalidate checks, reviews, mergeability, documentation and closing references. |
-| **Finalize** | Confirm the merge, verify the merge commit, reconcile issues and clean up safely. |
-
-### pr-prepare correction loop
-
-```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
-flowchart TD
-  S([New round]) --> I[Check exact PR head in CI]
-  I -->|still running| W[Wait for result] --> L((Check again))
-  I -->|infrastructure error| R[Retry CI within limit] --> L
-  I -->|all required checks pass| M[Continue to merge gate]
-  I -->|code failure| C[Compare failures with prior attempts]
-  C --> B{Correction budget left?}
-  B -->|no| X([Return budget exhausted])
-  B -->|yes| Q{Two corrections<br/>without progress?}
-  Q -->|yes| G[Ask strong profile for independent diagnosis]
-  G --> D[Fresh primary correction session]
-  Q -->|no| D
-  D --> A[Inspect actual worktree diff]
-  A -->|no meaningful change| N[Record unsuccessful attempt] --> L
-  A -->|relevant change| P[Commit and push] --> L
-  L --> I
-  classDef start fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
-  classDef inspect fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
-  classDef wait fill:#211a10,stroke:#f59e0b,color:#fbbf24,stroke-width:1.5px
-  classDef agent fill:#1d1925,stroke:#8b5cf6,color:#e9d5ff,stroke-width:1.5px
-  classDef change fill:#152019,stroke:#22c55e,color:#bbf7d0,stroke-width:1.5px
-  classDef stop fill:#241414,stroke:#ef4444,color:#fca5a5,stroke-width:1.5px
-  class S,L start
-  class I,C,M inspect
-  class W,R wait
-  class G,D agent
-  class A,P,N change
-  class X stop
-```
-
-`Wait`, `Retry CI`, `Commit + push` and a no-change attempt all return through the single
-**Next round** junction, so the loop has one back edge instead of four crossing arrows.
-
-### pr-merge graph
-
-```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
-flowchart TD
-  G[Check CI, reviews,<br/>draft state + conflicts] --> B{Any blockers?}
-  B -->|yes| X([Blocked])
-  B -->|no| V[Recheck current PR head]
-  V -->|head changed| X
-  V -->|head matches| M[Merge using expected SHA]
-  M --> C[Confirm GitHub merged state]
-  C --> P[Verify CI on merge commit]
-  P --> I[Reconcile issues + safe cleanup]
-  I --> D([Report delivery status])
-  classDef gate fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
-  classDef decision fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
-  classDef action fill:#1b1b1b,stroke:#383838,color:#f5f5f5,stroke-width:1.5px
-  classDef success fill:#102018,stroke:#22c55e,color:#86efac,stroke-width:1.5px
-  classDef blocked fill:#241414,stroke:#ef4444,color:#fca5a5,stroke-width:1.5px
-  class G,V gate
-  class B,A decision
-  class M,C,P,I action
-  class R,D success
-  class X blocked
-```
-
-A successful exit code is not enough: the resulting PR state is re-read after the merge.
-
-### pr-delivery composition
-
-```mermaid
-flowchart LR
-  S([Start]) --> P[pr-prepare]
-  P -->|ready| M[pr-merge]
-  P -->|blocked| B([Return blockers])
-  M --> R([Delivery result])
-```
-
-`pr-delivery` acquires no lease of its own: each child acquires and releases the shared PR lease.
-`pr-prepare` stops before merge; `pr-merge` revalidates everything from scratch.
-
-### Progress and stagnation
-
-```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, ui-sans-serif, system-ui, sans-serif","fontSize":"15px","background":"#171717","primaryColor":"#202020","primaryTextColor":"#f5f5f5","primaryBorderColor":"#383838","lineColor":"#a3a3a3","secondaryColor":"#202020","tertiaryColor":"#1b1b1b","edgeLabelBackground":"#171717"}}}%%
-flowchart TD
-  A[Baseline CI evidence] -->|all required checks pass| R([Resolved])
-  A -->|code failure| F[Compare check identities<br/>and normalized errors]
-  A -->|infrastructure failure| X[Retry within CI limit]
-  F -->|old failures disappear<br/>with comparable evidence| P[Progress]
-  F -->|equivalent failures persist| N[No observable progress]
-  F -->|previously passing check fails| G[Regression]
-  F -->|evidence is incomplete<br/>or incomparable| I[Inconclusive]
-  P --> P1[Reset stagnation count]
-  N --> N1[Increase count<br/>strong diagnosis at two]
-  G --> G1[Reset count<br/>strong only if policy allows]
-  I --> I1[Do not change count<br/>use execution budget]
-  X --> X1[Retry CI<br/>no correction attempt]
-  classDef resolved fill:#102018,stroke:#22c55e,color:#86efac,stroke-width:1.5px
-  classDef progress fill:#171c24,stroke:#60a5fa,color:#bfdbfe,stroke-width:1.5px
-  classDef caution fill:#211a10,stroke:#f59e0b,color:#fbbf24,stroke-width:1.5px
-  classDef error fill:#241414,stroke:#ef4444,color:#fca5a5,stroke-width:1.5px
-  class A,F progress
-  class R,P,P1 resolved
-  class N,N1,I,I1 caution
-  class G,G1,X,X1 error
-```
-
-When reliable test logs exist, identity is `file::test name`; otherwise comparison falls back to
-check-level identities. Two consecutive meaningful corrections without observable progress reach the
-default stagnation threshold and trigger one diagnosis request per episode. No-change attempts,
-infrastructure retries and provider-availability failures do not increment the stagnation counter.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-## Architecture
-
-| Layer | Responsibility |
-| --- | --- |
-| **T3 Workflow Engine** | Executes the body, journals every named primitive, replays after a wake or restart, pauses failed runs. |
-| **Deterministic steps** | Git, GitHub checks/statuses, filesystem inspection, report assembly, merge gating, cleanup. No model involved. |
-| **Agent steps** | Ordinary T3 threads with a self-contained brief and an optional structured return schema. Every invocation starts a fresh session. |
-| **Model policy** | Two shared profiles in `~/.config/t3-workflows/models.json`. Callers can override any role per run. |
-| **Persistent memory** | `T3.store` key-value records namespaced by repository and PR. No external database, RAG system or custom memory service. |
-| **Strategic orchestrator** | Outside this repository for now. Chooses which PRs/issues to work on; workflows stay independent of any one project. |
-
-Agent steps never continue an earlier thread in `pr-prepare` or `pr-delivery`. The workflow owns memory, and each
-correction receives a compact representation of the attempt history instead of a transcript.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-## Model configuration
-
-Model selection is centralized. Workflows name only two shared profiles:
-
-| Profile | Used for |
-| --- | --- |
-| `primary` | Ordinary assessment, decomposition, planning, implementation and correction. |
-| `strong` | Complex diagnosis, architectural reasoning, escalation and independent review. |
-
-Personal provider and model choices live **outside the repository**:
-
-```text
-~/.config/t3-workflows/models.json
-```
-
-Format:
-
-```json
-{
-  "profiles": {
-    "primary": {
-      "instanceId": "opencode",
-      "model": "<provider>/<routine-model>",
-      "fallbacks": [
-        { "instanceId": "opencode", "model": "<provider>/<fallback-model>" }
-      ]
-    },
-    "strong": {
-      "instanceId": "opencode",
-      "model": "<provider>/<strong-model>",
-      "options": [{ "id": "reasoningEffort", "value": "medium" }],
-      "fallbacks": [
-        { "instanceId": "opencode", "model": "<provider>/<fallback-model>" }
-      ]
-    }
-  },
-  "workflows": {}
-}
-```
-
-`instanceId` stays `opencode` (the T3 runtime instance). `model` is OpenCode's `provider/model`
-slug. List the models your installation exposes:
+Run this from the repository root. It never removes an existing directory.
 
 ```sh
+target="$PWD/workflows"
+link="$HOME/.t3/workflows"
+
+if [ -L "$link" ]; then
+  printf 'Existing symlink -> %s\n' "$(readlink "$link")"
+  # If it points somewhere else, remove only the link, then recreate it below.
+  [ "$(readlink "$link")" = "$target" ] || { rm "$link" && ln -s "$target" "$link"; }
+elif [ -e "$link" ]; then
+  # A real directory: preserve it under a new name instead of overwriting it.
+  mv "$link" "$link.pre-repo"
+  ln -s "$target" "$link"
+else
+  mkdir -p "$(dirname "$link")"
+  ln -s "$target" "$link"
+fi
+```
+
+Restart T3 Code once so its watcher binds to the new target. After that, adding a workflow file is
+discovered without a restart; see [reload behaviour](#reload-behaviour) for the exception that matters
+when editing an already loaded definition.
+
+### 2. Configure models
+
+Model policy lives outside the repository, in `~/.config/t3-workflows/models.json`. Start from
+[`docs/models.example.json`](docs/models.example.json) and replace the placeholders with ids printed by
+`opencode models`:
+
+```sh
+mkdir -p ~/.config/t3-workflows
+cp docs/models.example.json ~/.config/t3-workflows/models.json
 opencode models
-opencode models | grep '^commandcode/'
 ```
 
-To switch a profile, edit that one file. New runs pick it up. Runs already in progress or paused
-keep the models they resolved, because resolution happens inside a journaled `models` step. Optional
-per-workflow overrides go under `workflows`:
+A missing file, profile, workflow or role fails the journaled `models` step with the path and the
+available options. Nothing silently falls back to another provider. Format and precedence are in
+[Model policy](#model-policy).
 
-```json
-{
-  "workflows": {
-    "issue-assess": { "stronger": "primary" },
-    "pr-prepare": {
-      "correction": { "instanceId": "opencode", "model": "<provider>/<model>" }
-    }
-  }
-}
-```
+### 3. Run something read-only first
 
-Precedence, highest first:
-
-1. explicit invocation override: `payload.models.<role>`
-2. workflow-specific configuration: `workflows.<workflow>.<role>`
-3. shared profile: `profiles.primary` or `profiles.strong`
-
-### Fallbacks
-
-Each profile and each workflow-specific or invocation override may declare `fallbacks`. They are
-tried in order after the primary candidate. The list is finite, so an identical fallback is one
-bounded retry, not a loop.
-
-A fallback is attempted only for confirmed provider availability failures: rate limits, exhausted
-quotas, model-access or authorization errors, unreachable providers and turns that died before
-completing. It is **not** attempted for an agent that produced incorrect code, failed a test, timed
-out or returned output that did not match its schema. The raw failure reason is recorded; T3
-collapses some provider errors into “the agent’s turn was cut short”, which is treated as a bounded
-availability failure.
-
-Read-only agents retry on a fresh session. A mutating agent (for example `pr-prepare` correction)
-is retried only when the failed session left the worktree unchanged; if it left changes or moved
-HEAD, the workflow blocks and reports `fallback-blocked` so a caller can reconcile before trying
-again. The result records every attempted model with its reason and the model that actually ran.
-
-A missing config file, missing profile, unknown workflow or role in the config file, or malformed
-model fails the `models` step with the path and the available options. There is no silent fallback
-to OpenCode Go or another provider. [`docs/models.example.json`](docs/models.example.json) is a
-template: replace the `<provider>/<...>` placeholders with ids printed by `opencode models`. The
-real file is never committed.
-
-Continued-thread follow-ups (for example `issue-decompose`’s audit and revision turns) keep the
-session that already succeeded. Fallback applies when a fresh agent session starts; a later turn has
-no self-contained plan to replay on a different model.
-
-Only workflows listed in the role table are valid keys under `workflows`; an unknown workflow or
-role is rejected rather than ignored.
-
-Role mapping is central in [`workflows/models/config.ts`](workflows/models/config.ts):
-
-| Workflow | Roles |
-| --- | --- |
-| `codebase-analysis` | `explore` → primary, `analyze` → strong |
-| `issue-assess` | `assessment` → primary, `stronger` → strong |
-| `issue-decompose` | `decomposition` → primary, `assessment` → primary, `stronger` → strong |
-| `issue-implement` | `planning` → primary, `tests` → primary, `implementation` → primary, `verification` → primary, `diagnosis` → strong |
-| `pr-prepare` | `correction` → primary, `diagnosis` → strong |
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-## Repository layout
-
-```text
-workflows/                    T3 workflow definitions (loaded by T3)
-  models/config.ts            shared primary/strong model resolution
-  models/agent.ts             bounded fallback runner and failure classification
-  codebase-analysis.ts        read-only primary -> strong investigation
-  issue-assess-v9.ts          read-only issue readiness assessment (current v9)
-  issue-assess-v8.ts          corrected v8 entry retained for issue-implement
-  issue-assess/
-    definition.ts             shared v8/v9 body, schemas and v7/v8 registration
-    definition-v9.ts          fresh-path re-export used by the v9 entry
-    assess-v9.ts              pure routing, extraction, dimensions and outcome logic
-    assess-v7.ts              compatibility re-export of the pure logic
-    context-v9.ts             read-only GitHub/docs context gathering
-    context-v7.ts             compatibility re-export of the context gathering
-  issue-decompose.ts          oversized issue -> native GitHub sub-issues
-  issue-decompose/
-    decompose-core-v2.ts      semantic coverage, dependency, label and publication logic
-    context-v2.ts             read-only parent/sub-issue/decision/capability context
-    github-v2.ts              deterministic creation, intent recovery and relationship mutations
-  issue-implement.ts          one assessed issue -> remotely verified pull request
-  issue-implement/
-    definition.ts             workflow body, schemas and briefs
-    plan-core.ts              eligibility, plan validation, RED verdicts, progress, escalation, final coverage
-    ownership.ts              shared leases' PR phase marker and delivery isolation
-    workspace.ts              worktree, commit/push and pull-request mutations
-    context.ts                read-only issue relationship and pull-request context
-  pr-delivery.ts              three definitions: pr-prepare, pr-merge, pr-delivery
-  pr-delivery/
-    engine-logic.ts           pure progress, merge-gate and cleanup decisions
-    engine-ci.ts              provider adapters and normalized check observations
-    engine-git.ts             async Git/process integration
-tests/
-  models.test.ts              model profile resolution and precedence tests
-  issue-assess.test.ts        issue routing and staleness tests
-  issue-decompose.test.ts     semantic coverage, graph, recovery and publication tests
-  issue-implement.test.ts     eligibility, plan, TDD, escalation and coverage tests
-  pr-delivery.test.ts         Node tests for pure logic and Git boundaries
-  pr-delivery.ci.test.ts      provider-neutral verification tests
-archive/                      definitions and history T3 must not load
-docs/
-  models.example.json         template for ~/.config/t3-workflows/models.json
-  issue-assess.md             assessment inputs, context, outcomes, limitations
-  issue-decompose.md          decomposition contract, validation, publication and recovery
-  issue-implement.md          implementation contract, TDD loop, escalation, handoff
-  pr-delivery.md              inputs, memory, policy, limitations
-  t3-workflow-api.md          verified notes for the installed T3 build
-AGENTS.md                     rules for agents changing this repository
-```
-
-Only top-level `.ts` files under `workflows/` are loaded as definitions. Subfolders are helpers;
-dot-files and folders are ignored by the loader.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-## Getting started
-
-### Prerequisites
-
-- **T3 Code** with **Settings → Labs → Workflows** enabled.
-- The **`t3` CLI** installed by T3 Code.
-- **Provider instances** enabled for the models in your configuration file:
-  - the `opencode` runtime instance is required by the shared profile examples;
-  - `pr-prepare` and `pr-delivery` use the `correction` role from the `primary` profile.
-- **A registered T3 project** for the target repository. Agent steps accept a project id or an
-  absolute folder, but a local folder must already be registered.
-- For `pr-delivery`: an authenticated **`gh`** CLI. GitHub Actions logs and retries use `gh`.
-  CircleCI logs and retries additionally need `CIRCLE_TOKEN` in the server environment or
-  `~/.circleci/api-token`.
-- **Node 22** for the local tests.
-
-### Connect the repository to T3
-
-T3 watches `~/.t3/workflows` (or `$T3CODE_HOME/workflows`). Make that path a **directory symlink** to
-`workflows/` here, so this repository is the only source of truth:
+`codebase-analysis` needs no GitHub access and changes nothing:
 
 ```sh
-# only if a real folder already exists
-mv ~/.t3/workflows ~/.t3/workflows.pre-repo
-ln -s "/absolute/path/to/t3-workflows/workflows" ~/.t3/workflows
+t3 workflow start codebase-analysis \
+  --input '{"project":"/absolute/path/to/registered/project","question":"How does authentication work?"}' \
+  --key "codebase-analysis/auth"
 ```
 
-Restart T3 Code once after creating the link so its watcher binds to the new target. After that,
-adding or editing a file under `workflows/` is hot-reloaded. There is no copy, sync script or
-background watcher.
-
-A per-file symlink is **not** sufficient: T3 watches the directory, not symlink targets. Moving the
-whole watched directory to a symlink makes T3 watch the repository's real files.
-
-Use the same one-time setup on every machine. Files in `archive/` are preserved but never loaded.
-
-### Start a run
-
-```sh
-t3 workflow start <name> --input '<json>' --key "<name>/<unique-slug>"
-```
-
-`--key` is idempotent across retries and version bumps: the same key returns the same run. Use a new
-key for a new question or a new delivery attempt.
+Watch it, then inspect the typed result:
 
 ```sh
 t3 workflow list
@@ -612,23 +176,71 @@ t3 workflow show <run-id>
 t3 workflow show <run-id> --json
 ```
 
-`pr-prepare` and `pr-merge` use the shared PR lease. Starting a second run while the first holds it
-returns a structured blocked result instead of touching the same worktree. `pr-delivery` acquires
-no lease itself; its children do.
+`--key` is idempotent: the same key returns the same run, including after a version bump. Use a new
+key for a new question or a new delivery attempt.
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+### 4. Move to GitHub-backed workflows
 
-## Workflows
+`issue-assess` is still read-only but reads an issue and the repository over `gh`:
+
+```sh
+t3 workflow start issue-assess \
+  --input '{"project":"/absolute/path/to/registered/project","repository":"owner/repo","issue":42}' \
+  --key "issue-assess/owner-repo-42"
+```
+
+Then, in order of increasing permission: `issue-decompose` (writes issues, supports
+`"publication":{"mode":"preview"}`), `issue-implement` (writes a branch and a draft PR),
+`pr-prepare` (pushes corrections), and finally `pr-merge` / `pr-delivery` (merge).
+
+## How the workflows work
+
+Each section below is the same shape: purpose, control flow, the decisions that carry real weight, and
+the boundary the workflow refuses to cross. Detailed contracts live in `docs/`.
+
+### Diagram conventions
+
+Diagrams are Mermaid source in this file. Color is a secondary cue; every step is also readable from
+its shape and label.
+
+| Element | Meaning |
+| --- | --- |
+| Violet card | A language-model turn, with the profile and session mode in the label |
+| Blue parallelogram | Typed data or evidence passed to the next step |
+| Graphite card | Deterministic workflow code: I/O, commits, API calls; a whole workflow in the system diagram |
+| Diamond | A deterministic decision, never a model judgment |
+| Amber card | A wait, a retry, an escalation, or a result that stops for a person |
+| Green terminal | A verified, successful outcome |
+| Red terminal | A blocker, a failure or an explicit stop |
+| Dashed border | Optional or planned; not on every run |
 
 ### codebase-analysis
 
-A minimal, read-only workflow that demonstrates typed communication between two models:
+A deliberately small workflow that demonstrates the whole idea: one model explores, another verifies,
+and code assembles the answer. It is the cheapest way to confirm that model resolution and agent steps
+work on your installation.
 
-1. **explore** — the `primary` profile reads the repository and returns structured findings:
-   summary, relevant files, evidence (path, line range, quote), uncertainties.
-2. **analyze** — the `strong` profile receives those findings as data, treats them as hypotheses,
-   verifies the important claims in the same repository, and returns an assessment.
-3. **report** — a deterministic step assembles both results into the workflow's typed return value.
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
+flowchart LR
+  q([Project + question]) --> ex["explore<br/>primary"]
+  ex --> f[/"findings<br/>+ evidence"/]
+  f --> an["analyze<br/>strong"]
+  an --> a[/"assessment<br/>+ verification"/]
+  a --> out([Typed answer<br/>assembled by code])
+  classDef agent fill:#F3F0FF,stroke:#7C3AED,color:#3B0764,stroke-width:1.5px
+  classDef data fill:#EFF6FF,stroke:#2563EB,color:#0C2D6B,stroke-width:1.5px
+  classDef ok fill:#F0FDF4,stroke:#15803D,color:#052E16,stroke-width:1.5px
+  class q,out ok
+  class ex,an agent
+  class f,a data
+```
+
+- The second model receives the first model's findings **as JSON**, not as prose to trust. Its brief
+  says to treat them as hypotheses and re-read the code.
+- Both turns run in `plan` interaction mode with an explicit read-only brief. That is an interaction
+  contract, not a sandbox.
+- Nothing is written to the target repository and no project checks run.
 
 ```sh
 t3 workflow start codebase-analysis \
@@ -636,511 +248,619 @@ t3 workflow start codebase-analysis \
   --key "codebase-analysis/auth"
 ```
 
-Override models for one run without changing the body or the shared profiles:
-
-```sh
-t3 workflow start codebase-analysis \
-  --input '{
-    "project":"/absolute/path/to/repo",
-    "question":"How does authentication work?",
-    "models":{
-      "explore":{"instanceId":"opencode","model":"<provider>/<model>"},
-      "analyze":{"instanceId":"opencode","model":"<provider>/<model>","options":[{"id":"reasoningEffort","value":"medium"}]}
-    }
-  }' \
-  --key "codebase-analysis/auth-strong"
-```
-
 ### issue-assess
 
-Read-only assessment of whether an issue is sufficiently defined, still relevant, appropriately
-sized and ready for an inexpensive coding model. It retrieves the issue, labels, comments, linked
-issues, PRs, base commit and a bounded set of repository documentation; extracts acceptance
-requirements with configurable multilingual headings; then routes deterministic labels and runs a
-fresh `primary` assessment only for `ready`/`ready-for-agent` issues. The `strong` profile reviews
-low-confidence or contradictory assessments.
+Read-only assessment of whether an issue is sufficiently defined, still relevant, appropriately sized
+and safe to hand to an inexpensive model. The result separates six dimensions — relevance,
+requirements, granularity, dependencies, decomposition and execution eligibility — from one compatible
+top-level outcome.
 
-The result keeps six independent dimensions — relevance, requirements, granularity, dependencies,
-decomposition and execution eligibility — alongside a compatible top-level outcome. Completion is
-judged criterion by criterion; a merged PR, green CI or implementer-written documentation is not
-proof that an original requirement was met or that a narrower claim was authorized. Decomposition
-slices must record covered requirements, slice dependencies, external blockers, human authorization
-and independent implementability.
-
-```sh
-t3 workflow start issue-assess \
-  --input '{
-    "project":"/absolute/path/to/registered/project",
-    "repository":"owner/repo",
-    "issue":42,
-    "requirements":{"acceptanceHeadings":["criteri di accettazione"]},
-    "exploration":{"timeoutMinutes":20,"advisoryToolCalls":60}
-  }' \
-  --key "issue-assess/owner-repo-42-20261128"
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
+flowchart TB
+  s([Issue]) --> ctx["read issue, labels, PRs,<br/>base SHA · bounded docs"]
+  ctx --> ext["extract criteria<br/>route labels"]
+  ext --> route{"deterministic routing"}
+  route -->|"excluded, unlabelled,<br/>in progress, blocked"| det([Typed outcome<br/>no model call])
+  route -->|"ready label"| as["assessment<br/>primary · plan mode"]
+  as --> strong{"low confidence,<br/>contradiction, unclear<br/>relevance, oversized?"}
+  strong -->|no| out([Typed outcome])
+  strong -->|yes| rev["independent assessment<br/>strong"]
+  rev --> agree{"same outcome?"}
+  agree -->|yes| out
+  agree -->|no| inc([Inconclusive<br/>human review])
+  classDef agent fill:#F3F0FF,stroke:#7C3AED,color:#3B0764,stroke-width:1.5px
+  classDef step fill:#F4F4F5,stroke:#52525B,color:#18181B,stroke-width:1.5px
+  classDef wait fill:#FFFBEB,stroke:#B45309,color:#451A03,stroke-width:1.5px
+  classDef ok fill:#F0FDF4,stroke:#15803D,color:#052E16,stroke-width:1.5px
+  classDef bad fill:#FEF2F2,stroke:#B91C1C,color:#450A0A,stroke-width:1.5px
+  class s,ctx,ext,route,strong,agree step
+  class as,rev agent
+  class out ok
+  class det wait
+  class inc bad
 ```
 
-`models.assessment` and `models.stronger` are optional; when present they override the shared
-profiles for this run. The `strong` profile is used only when the first assessment reports low
-confidence, contradictory evidence or substantial architectural uncertainty.
-`requirements.acceptanceHeadings`
-adds to the built-in list, and `exploration` sets the agent timeout and advisory tool-call budget;
-elapsed time and reported tool calls are returned, and an exhausted budget caps confidence at
-medium and keeps the outcome out of `ready`. Completion evidence is judged independently from
-requirement sufficiency: a clear new feature can be `ready` while its completion is honestly
-`unverified`, whereas unclear relevance, contradicted evidence, partial evidence or a claimed
-implementation without criterion-level proof are not. The result includes the assessed base SHA and
-issue revision so downstream workflows can reject stale assessments. Details, dimensions and
-outcome precedence are in [`docs/issue-assess.md`](docs/issue-assess.md).
+- Deterministic routing wins over model judgment for Wayfinder and wontfix labels, needs-triage,
+  needs-info, ready-for-human, open PRs, live runs and explicit open dependencies. A missing label is
+  not evidence of readiness.
+- The strong profile runs **only** when the first assessment reports low confidence, contradictory
+  requirements, unclear relevance or oversized granularity. Most issues never invoke it.
+- **Readiness and completion are independent.** A genuinely missing feature with clear criteria is
+  `ready` while its completion evidence is honestly `unverified`. The same distinction protects the other
+  direction: a merged PR, green CI or implementer-written documentation proves what was delivered, not
+  that the original requirement was met or that a narrower claim was authorized.
+- Optional questions belong in `unresolvedQuestions` and never block. Ambiguities, missing decisions
+  and contradictions do block, even when the summary claims the requirements are sufficient.
+- The result records `baseSha`, `issueUpdatedAt` and `issueRevision`. Downstream workflows must compare
+  them; staleness is reported, not enforced here.
 
 ### issue-decompose
 
-Turns an oversized implementation issue into smaller GitHub sub-issues. It reads the parent, its
-native sub-issues and blockers, the relevant ADRs/glossary and the assessment; invokes `issue-assess`
-as a native child when no fresh assessment is supplied; drafts vertical slices with the installed
-`to-tickets` methodology; validates coverage, dependencies and duplicates deterministically; and
-publishes only the validated batch.
+Turns an oversized issue into vertical slices published as native GitHub sub-issues. The model proposes;
+deterministic steps validate, publish and verify. It never implements a slice, never edits the target
+repository, and never closes the parent.
+
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
+flowchart TB
+  s([Oversized issue]) --> ctx["read parent, children,<br/>blockers, docs, capabilities"]
+  ctx --> assess["assessment<br/>reused if fresh, else child"]
+  assess --> guard{"decomposable?"}
+  guard -->|no| stop([Typed stop])
+  guard -->|ok| draft["draft vertical slices<br/>primary · plan mode"]
+  draft --> val{"deterministic<br/>validation"}
+  val -->|errors| fix["bounded revision<br/>same thread"]
+  fix --> val
+  val -->|ok| audit["semantic audit<br/>same agent, same thread"]
+  audit -->|"missing<br/>obligation"| fix
+  audit -->|"all<br/>covered"| review["advisory review<br/>strong · when triggered"]
+  review --> pre{"parent unchanged?"}
+  pre -->|no| stop2([Blocked: re-run])
+  pre -->|yes| pub{"publish?"}
+  pub -->|preview| prev([Preview result<br/>no GitHub writes])
+  pub -->|publish| create["persist intent, create or<br/>adopt, link, block"]
+  create --> verify["verify sub-issues<br/>and blocked-by edges"]
+  verify --> out([Typed result])
+  classDef agent fill:#F3F0FF,stroke:#7C3AED,color:#3B0764,stroke-width:1.5px
+  classDef step fill:#F4F4F5,stroke:#52525B,color:#18181B,stroke-width:1.5px
+  classDef wait fill:#FFFBEB,stroke:#B45309,color:#451A03,stroke-width:1.5px
+  classDef ok fill:#F0FDF4,stroke:#15803D,color:#052E16,stroke-width:1.5px
+  classDef bad fill:#FEF2F2,stroke:#B91C1C,color:#450A0A,stroke-width:1.5px
+  classDef optional fill:#F3F0FF,stroke:#7C3AED,color:#3B0764,stroke-width:1.5px,stroke-dasharray:4 3
+  class s,ctx,guard,val,pre,pub,create,verify step
+  class assess,draft,audit,fix agent
+  class review optional
+  class prev,out ok
+  class stop,stop2 bad
+```
+
+- **Publish mode takes an exclusive parent lease** before the assessment and before any model call in
+  that mode, re-reads the parent revision immediately before publication, and releases the lease on
+  exit. Preview mode takes no lease and writes nothing.
+- **Three different review mechanisms, not one.** Deterministic validation is pure code. The semantic
+  audit is the **same agent on the same thread**, checking that every constituent obligation survived
+  into a concrete acceptance criterion. The strong-profile review is a separate model, advisory only,
+  and triggered by warnings, low plan confidence, six or more slices, non-extracted criteria or a
+  failed validation.
+- Revisions are bounded at two turns by default, and every revision goes back to the same draft thread
+  — a continuation, not a fresh session.
+- Publication persists an **intent** before each remote create, then reuses, adopts or creates at most
+  one issue per slice. Interrupted publication is recoverable by intent marker, but create is not
+  idempotent at the GitHub API level: recovery is a reconciliation, not an exactly-once guarantee.
+- Preview runs the whole pipeline minus every GitHub write, which is the recommended first run.
 
 ```sh
 t3 workflow start issue-decompose \
-  --input '{
-    "project":"/absolute/path/to/registered/project",
-    "repository":"owner/repo",
-    "issue":143,
-    "publication":{"mode":"preview"}
-  }' \
-  --key "issue-decompose/owner-repo-143-20261129"
+  --input '{"project":"/absolute/path/to/project","repository":"owner/repo","issue":143,"publication":{"mode":"preview"}}' \
+  --key "issue-decompose/owner-repo-143"
 ```
-
-Decomposition, assessment and independent review use the shared profiles; `models` can override
-any role for a single run. `publication.mode` is `publish` by default; `preview` runs the full
-decomposition and validation without creating anything. In publish mode the workflow takes an exclusive parent lease, revalidates
-the parent, creates or reuses one issue per slice with a stable intent, links native sub-issues and
-adds native blocked-by edges, then verifies them. The intent (repository + parent + slice + title)
-is persisted before the remote call and embedded in the issue marker; a resumed run enumerates the
-repository's recent issues and adopts a match, and stops rather than creating a second issue when
-the outcome is ambiguous. Created slices get the configured ready-for-agent, needs-info or
-ready-for-human label; relevant parent labels and the milestone are inherited. The parent stays
-open. Slices are returned as `actionable`, `blocked`, `needsInfo` or `humanOnly`, with
-created/reused/recovered URLs and the dependency graph.
-
-Every criterion is split into constituent obligations. The plan must quote each obligation verbatim
-from the original requirement and tie it to a concrete acceptance criterion; negatives,
-security/privacy constraints, evidence duties and compound clauses each need their own row. A
-same-agent audit reviews the semantics and may trigger one bounded revision before anything is
-published. Details and recovery semantics are in
-[`docs/issue-decompose.md`](docs/issue-decompose.md).
 
 ### issue-implement
 
-Implements one assessed issue and leaves a remotely verified draft pull request ready for review. It
-does not merge, it does not perform the future `pr-review`, and it never runs the target project's
-checks locally.
+The largest workflow, and the one that changes code. It implements one assessed issue as a sequence of
+remote TDD cycles in an isolated worktree, then leaves a review-ready pull request. It never merges and
+never performs independent review.
+
+**Lifecycle**
+
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
+flowchart TB
+  s([Issue + optional assessment]) --> gate{"pre-gate<br/>labels · state · blockers · leases"}
+  gate -->|blocked| stop([Typed blocker])
+  gate -->|ok| as["assessment gate<br/>reuse fresh, else issue-assess v8"]
+  as --> own["issue lease + isolated worktree<br/>at the verified base commit"]
+  own --> plan["technical plan<br/>primary · structurally validated"]
+  plan --> tdd["adaptive TDD groups<br/>remote RED → GREEN"]
+  tdd --> fin["final verification<br/>fresh, read-only"]
+  fin --> cov{"every requirement<br/>verified?"}
+  cov -->|"gap within budget"| tdd
+  cov -->|yes| ready(["Review-ready PR<br/>phase=ready · never merged"])
+  cov -->|no| inc(["Draft PR + typed blocker<br/>incomplete or failed"])
+  esc["strong escalation<br/>evidence-backed only"] -.-> tdd
+  classDef agent fill:#F3F0FF,stroke:#7C3AED,color:#3B0764,stroke-width:1.5px
+  classDef step fill:#F4F4F5,stroke:#52525B,color:#18181B,stroke-width:1.5px
+  classDef wait fill:#FFFBEB,stroke:#B45309,color:#451A03,stroke-width:1.5px
+  classDef ok fill:#F0FDF4,stroke:#15803D,color:#052E16,stroke-width:1.5px
+  classDef bad fill:#FEF2F2,stroke:#B91C1C,color:#450A0A,stroke-width:1.5px
+  class s,gate,cov step
+  class as,plan,fin agent
+  class tdd step
+  class esc wait
+  class own step
+  class ready ok
+  class stop,inc bad
+```
+
+Ownership fails closed through three mechanisms: the shared **issue lease**, the shared **PR lease**,
+and a **phase marker** in the PR body that only deterministic steps write. `pr-prepare` and `pr-merge`
+refuse a marked PR whose phase is not `ready`, so clearing the draft flag by hand cannot make an
+incomplete implementation deliverable.
+
+A supplied assessment is reused only while its base SHA and issue revision still match; otherwise
+`issue-assess` v8 runs as a native child. Planning is then validated deterministically before any code
+is written: every behavior must sit in exactly one coherent group and every criterion must be mapped.
+A rejected plan gets one revision on the same planning thread; a plan that still fails ends the run
+instead of proceeding on an unverifiable scope.
+
+**Inside the adaptive loop**
+
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
+flowchart TB
+  sel([Next behavioral group]) --> red["RED: tests only<br/>primary · fresh session"]
+  red --> rci["commit, push, observe the exact SHA"]
+  rci --> rv{"RED verdict"}
+  rv -->|"expected failure"| green["GREEN: implement the behavior<br/>primary · fresh session"]
+  rv -->|"already passing"| ap["read-only investigation<br/>record as already implemented"]
+  rv -->|"invalid setup, undiscovered"| red
+  rv -->|"infrastructure"| infra["retry the provider run<br/>no correction consumed"] --> rci
+  ap --> integ
+  green --> gci["commit, push, observe the exact SHA"]
+  gci --> gv{"remote result"}
+  gv -->|passing| integ["test integrity +<br/>semantic review of each test"]
+  gv -->|failing| prog{"progress classification"}
+  prog -->|"progress, regression"| green
+  prog -->|"no progress at threshold"| esc["one diagnosis · strong"] --> green
+  integ --> next{"groups remaining?"}
+  next -->|yes| sel
+  next -->|no| fin(["final verification"])
+  classDef agent fill:#F3F0FF,stroke:#7C3AED,color:#3B0764,stroke-width:1.5px
+  classDef data fill:#EFF6FF,stroke:#2563EB,color:#0C2D6B,stroke-width:1.5px
+  classDef step fill:#F4F4F5,stroke:#52525B,color:#18181B,stroke-width:1.5px
+  classDef wait fill:#FFFBEB,stroke:#B45309,color:#451A03,stroke-width:1.5px
+  classDef ok fill:#F0FDF4,stroke:#15803D,color:#052E16,stroke-width:1.5px
+  class sel,rci,gci,rv,gv,prog,next step
+  class red,green,ap agent
+  class infra,esc wait
+  class integ data
+  class fin ok
+```
+
+- A failing pipeline is **not** RED evidence. The verdict distinguishes expected failure, unrelated
+  failure, undiscovered test, already-passing behavior, infrastructure failure and missing evidence. A
+  test that failed before its assertion ran — module resolution, import or syntax error — is an
+  **invalid** setup failure and is retried, not accepted.
+- An already-passing behavior is recorded as such after a read-only investigation. No RED cycle is
+  manufactured.
+- Progress is decided in TypeScript from real failures, never by a model. Infrastructure failures,
+  pending results and provider unavailability consume no correction budget and do not increment
+  stagnation.
+- The strong profile is an **exception path, not a stage**: an ordinary implementation completes
+  without it. It is consulted for an evidence-backed planning uncertainty, an evidence-backed
+  architectural signal, or two meaningful attempts without progress.
+- Removing or skipping a test that was observed failing blocks the group unless a concrete written
+  reason exists. Final verification also reviews each touched test semantically, because a green test
+  with the same name and a deleted assertion is still green.
+- The target project's tests, builds, lint and typecheck never run locally. Every observation comes
+  from CI on the exact commit.
+- The workflow creates a draft PR on the first commit and marks it ready only after verification
+  reports every criterion verified. A `ready` outcome therefore means "review this", never "delivered".
 
 ```sh
 t3 workflow start issue-implement \
-  --input '{
-    "project":"/absolute/path/to/registered/project",
-    "repository":"owner/repo",
-    "issue":42
-  }' \
-  --key "issue-implement/owner-repo-42-20261201"
+  --input '{"project":"/absolute/path/to/project","repository":"owner/repo","issue":42}' \
+  --key "issue-implement/owner-repo-42"
 ```
-
-A deterministic pre-gate rejects ineligible work before any model call: non-open issues, Wayfinder
-and human-only labels, open native blocked-by relationships, parents with open sub-issues, slices of
-an open parent, an unowned open pull request and another run's live lease. A ready label is only a
-routing signal, never proof of readiness. A supplied assessment is revalidated against the base SHA
-and issue revision; otherwise `issue-assess` v8 runs as a native child, excluding this run from its
-own active-run check.
-
-The workflow then takes the shared issue lease, prepares an isolated worktree at the verified base
-commit, plans with the `primary` profile and validates the plan structurally (every behavior in
-exactly one coherent group, every criterion mapped). Each TDD group runs a real remote cycle: RED
-writes tests only, the workflow rejects any production change in that commit, and the resulting CI
-observation is classified as expected failure, unrelated failure, undiscovered test, already-passing
-behavior, infrastructure failure or missing evidence. A failing pipeline is never accepted as RED
-evidence. GREEN implements the behavior; a failure consumes a correction, is classified as progress
-or no-observable-progress from actual failures, and only two meaningful attempts without progress
-reach the strong profile. The remaining groups may be revised once when verified work invalidates
-them.
-
-Final verification is a fresh read-only session that must verify every requirement with concrete
-evidence, satisfy each negative obligation, confirm documentation and report any weakened behavior
-or requirement drift. Missing work returns to implementation within the budget; an unresolved
-mandatory item returns `implementation-incomplete` or `verification-failed`, and the pull request
-stays a draft.
-
-The PR carries a phase marker written only by deterministic steps. `pr-prepare` and `pr-merge`
-refuse a marked PR whose phase is not `ready`, so a cleared draft flag or an expired lease cannot
-make an incomplete implementation deliverable. Full inputs, outcomes, escalation policy, durable
-state and limitations are in [`docs/issue-implement.md`](docs/issue-implement.md).
 
 ### pr-prepare
 
-Brings an existing PR to a verified, merge-ready state and **never merges**. It owns initialization,
-the worktree, CI observation, corrections, persistent memory, progress/stagnation, strong-profile
-diagnosis and readiness assessment.
+Brings an existing PR to a verified, merge-ready state. It is the long-running correction loop: observe
+CI, correct real failures, and stop at readiness.
+
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
+flowchart TB
+  s([PR + policy]) --> init["acquire PR lease<br/>adopt or create worktree"]
+  init --> obs["observe checks and statuses<br/>on the exact head"]
+  obs --> st{"result"}
+  st -->|"pending or<br/>infrastructure"| wait["wait, or retry the provider<br/>no correction consumed"]
+  wait --> round
+  st -->|failing| cls["classify progress"]
+  cls -->|"stagnation<br/>threshold"| dia["diagnosis · strong"]
+  dia --> corr
+  cls --> corr["fresh correction<br/>primary"]
+  corr --> push["inspect the real diff,<br/>commit and push"]
+  push --> round(("next round"))
+  round --> obs
+  st -->|passing| gate{"merge gate<br/>head · reviews · draft<br/>docs · closing refs"}
+  gate -->|blockers| blocked([Typed blocked result])
+  gate -->|ready| ok(["ready · no merge"])
+  classDef agent fill:#F3F0FF,stroke:#7C3AED,color:#3B0764,stroke-width:1.5px
+  classDef step fill:#F4F4F5,stroke:#52525B,color:#18181B,stroke-width:1.5px
+  classDef wait fill:#FFFBEB,stroke:#B45309,color:#451A03,stroke-width:1.5px
+  classDef ok fill:#F0FDF4,stroke:#15803D,color:#052E16,stroke-width:1.5px
+  classDef bad fill:#FEF2F2,stroke:#B91C1C,color:#450A0A,stroke-width:1.5px
+  class s,init,obs,st,cls,push,gate,round step
+  class corr agent
+  class wait,dia wait
+  class ok ok
+  class blocked bad
+```
+
+- Each correction is a **fresh session** with a compact, structured attempt history instead of a
+  transcript. The workflow owns memory; the model does not accumulate conversation.
+- A failed correction session that left worktree changes or moved HEAD blocks the run instead of being
+  retried blindly.
+- Escalation happens once per stagnation episode at the configured threshold, default two meaningful
+  corrections without observable progress.
+- Readiness means the merge gate is satisfied **at the exact head** — not that anything was merged,
+  and not that closing references were reconciled.
 
 ```sh
 t3 workflow start pr-prepare \
-  --input '{
-    "project":"/absolute/path/to/registered/project",
-    "worktree":"/absolute/path/to/isolated/worktree",
-    "repository":"owner/repo",
-    "pullRequest":123,
-    "verification":{
-      "require":["ci/circleci: check","test"],
-      "providers":["circleci","github-actions"],
-      "includeMergeRef":true,
-      "branchProtection":"none",
-      "reviewsRequired":false
-    }
-  }' \
-  --key "pr-prepare/owner-repo-123-20261128"
+  --input '{"project":"/absolute/path/to/project","repository":"owner/repo","pullRequest":123,
+            "verification":{"require":["test"],"branchProtection":"none","reviewsRequired":false}}' \
+  --key "pr-prepare/owner-repo-123"
 ```
-
-The typed result contains readiness, exact head/base, verification policy and observations,
-blockers, worktree identity/ownership and a summary. The PR lease is released on termination; the
-worktree and memory remain for a later `pr-merge`.
 
 ### pr-merge
 
-Deterministic and model-free. It can run without a previous `pr-prepare`, revalidates the complete
-gate, merges with the expected head SHA, confirms GitHub's merge state, verifies the integrated
-commit, reconciles issues, cleans up authorized resources and releases the lease.
+Deterministic and model-free. It runs no agent, and it deliberately revalidates everything instead of
+trusting an earlier `pr-prepare` result.
 
-Starting `pr-merge` **is** the authorization to merge. Pass `expectedHead` from a preparation result
-to reject unexpected head changes.
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
+flowchart TB
+  s([Expected head + policy]) --> lock["acquire PR lease"]
+  lock --> checks["revalidate open state, head,<br/>phase, CI, reviews, protection, refs"]
+  checks --> q{"all clear?"}
+  q -->|no| notmerged([Not merged<br/>typed blocker])
+  q -->|yes| merge["gh pr merge --match-head-commit"]
+  merge --> conf{"GitHub reports merged?"}
+  conf -->|no| notmerged
+  conf -->|yes| post["observe CI on<br/>the merged commit"]
+  post --> rec["reconcile issues<br/>safe cleanup"]
+  rec --> v(["Merged, CI verified"])
+  rec --> f(["Merged, CI failed"])
+  rec --> u(["Merged, verification<br/>insufficient"])
+  classDef step fill:#F4F4F5,stroke:#52525B,color:#18181B,stroke-width:1.5px
+  classDef ok fill:#F0FDF4,stroke:#15803D,color:#052E16,stroke-width:1.5px
+  classDef bad fill:#FEF2F2,stroke:#B91C1C,color:#450A0A,stroke-width:1.5px
+  classDef wait fill:#FFFBEB,stroke:#B45309,color:#451A03,stroke-width:1.5px
+  class s,lock,checks,q,merge,conf,rec step
+  class v ok
+  class f,u,notmerged bad
+  class post wait
+```
+
+- `--match-head-commit` makes a concurrent push fail the merge instead of merging an unverified head.
+- No force push, no `--admin`, no protection bypass. An expired lease is never taken over automatically.
+- A successful exit code is not success: the PR state, merge commit and merge time are re-read from
+  GitHub.
+- The three terminal outcomes are distinct on purpose. Merged is not the same as verified, and the
+  result says which one happened.
 
 ```sh
 t3 workflow start pr-merge \
-  --input '{
-    "project":"/absolute/path/to/registered/project",
-    "repository":"owner/repo",
-    "pullRequest":123,
-    "expectedHead":"<verified-head-sha>",
-    "verification":{
-      "require":["ci/circleci: check","test"],
-      "branchProtection":"none",
-      "reviewsRequired":false
-    }
-  }' \
-  --key "pr-merge/owner-repo-123-20261128"
+  --input '{"project":"/absolute/path/to/project","repository":"owner/repo","pullRequest":123,
+            "expectedHead":"<verified-head-sha>",
+            "verification":{"require":["test"],"branchProtection":"none","reviewsRequired":false}}' \
+  --key "pr-merge/owner-repo-123"
 ```
-
-Outcomes distinguish not merged, merged and verified, merged with failed verification, and merged
-with incomplete/unavailable verification.
 
 ### pr-delivery
 
-A thin composition using `T3.invoke`:
+A thin `T3.invoke` composition. It holds no lease of its own.
 
-1. invoke `pr-prepare`;
-2. if it is ready, invoke `pr-merge` with the verified head and policy;
-3. otherwise return the preparation blockers;
-4. return the combined delivery result.
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
+flowchart LR
+  s([PR]) --> p["pr-prepare"] --> q{"ready?"}
+  q -->|no| b([Return blockers])
+  q -->|yes| m["pr-merge<br/>expected head"] --> r([Delivery result])
+  classDef step fill:#F4F4F5,stroke:#52525B,color:#18181B,stroke-width:1.5px
+  classDef ok fill:#F0FDF4,stroke:#15803D,color:#052E16,stroke-width:1.5px
+  classDef bad fill:#FEF2F2,stroke:#B91C1C,color:#450A0A,stroke-width:1.5px
+  class s,p,q,m step
+  class r ok
+  class b bad
+```
 
-It acquires **no lease of its own**; each child owns the shared, version-independent PR lease.
-Selecting `pr-delivery` authorizes the complete process; there is no merge flag and no
-prepare-only mode.
+Preparation runs first and always; merge runs only when preparation returns `ready`, and receives the
+prepared head as `expectedHead`. A non-ready preparation ends the run with its blockers. No additional
+model layer sits between the two children.
 
 ```sh
 t3 workflow start pr-delivery \
-  --input '{
-    "project":"/absolute/path/to/registered/project",
-    "worktree":"/absolute/path/to/isolated/worktree",
-    "repository":"owner/repo",
-    "pullRequest":123,
-    "verification":{
-      "require":["ci/circleci: check","test"],
-      "providers":["circleci","github-actions"],
-      "branchProtection":"none",
-      "reviewsRequired":false
+  --input '{"project":"/absolute/path/to/project","repository":"owner/repo","pullRequest":123,
+            "verification":{"require":["test"],"branchProtection":"none","reviewsRequired":false}}' \
+  --key "pr-delivery/owner-repo-123"
+```
+
+### Progress and stagnation
+
+Both long-running workflows share one progress policy in `workflows/pr-delivery/engine-logic.ts`.
+Comparison uses test identities (`file::test name`) when the provider exposes reliable test records, and
+falls back to check-level identities otherwise. The outcomes are `resolved`, `progress`,
+`no-observable-progress`, `regression`, `inconclusive` and `infrastructure-failure`. Only meaningful
+corrections without observable progress increment stagnation; pending results, inconclusive evidence,
+infrastructure failures and no-change attempts do not. Two consecutive increments reach the default
+threshold and trigger one diagnosis per episode.
+
+The workflows do not share budgets: defaults differ (for example `pr-prepare` allows six corrections and
+`issue-implement` eight, with per-group RED attempts and a final-verification count of its own). Use each
+workflow's input table in `docs/` rather than assuming they are interchangeable.
+
+## Architecture
+
+The repository adds no engine, scheduler or memory service. It is a set of definitions and helpers on
+top of what T3 already provides.
+
+| Layer | Responsibility |
+| --- | --- |
+| T3 workflow engine | Runs the body, journals every named primitive, replays after a wake or restart, pauses failed runs. |
+| Deterministic steps | Git, GitHub reads and mutations, filesystem inspection, validation, report assembly, merge gating, cleanup. No model. |
+| Agent steps | Ordinary T3 threads with a self-contained brief and an optional structured return schema. |
+| Model policy | Two shared profiles in `~/.config/t3-workflows/models.json`, resolved in one journaled step per run. |
+| State | `T3.store` records namespaced by repository, issue or PR. No external database, RAG system or memory service. |
+
+Durability comes from the primitives, not from conventions: named steps return their stored value on
+replay, so a resumed run does not repeat a commit, a merge or an agent turn that already completed. That
+is also why primitive names must be unique within a run and why loops use distinct names.
+
+### Repository layout
+
+```text
+workflows/                 T3 definitions (only top-level .ts files are loaded)
+  models/                  shared profile resolution and the bounded fallback runner
+  issue-assess/            shared definitions, pure routing, read-only context
+  issue-decompose/         semantic coverage, publication and recovery logic
+  issue-implement/         body, plan validation, ownership, worktree operations
+  pr-delivery/             pure decision logic, CI adapters, git integration
+  codebase-analysis.ts     two-model read-only investigation
+  issue-assess*.ts         versioned entry points: v1, v2, v7 and v8 compatibility, v9 current
+  issue-decompose.ts       v2
+  issue-implement.ts       v1, re-exported from its folder
+  pr-delivery.ts           three definitions: pr-prepare v1, pr-merge v1, pr-delivery v4
+tests/                     Node test files for the deterministic surface
+archive/                   retired definitions and history T3 must not load
+docs/                      contracts per workflow, API notes, model template, validation evidence
+AGENTS.md                  rules for changing this repository
+```
+
+Subfolders are helpers, not definitions. A file added under `workflows/` is discovered; an imported
+helper that already ran is not re-read without a new module path or a server restart.
+
+### Reload behaviour
+
+Discovery and replacement behave differently, and the distinction matters while developing:
+
+- A **new** definition file under the watched directory is discovered without a restart.
+- An **in-place edit** to an already loaded body is not reliably picked up. Adding or removing any file
+  forces a rescan, which is a practical workaround, but do not assume the edit is live.
+- Editing an **imported helper** requires a new module path (this repository versions helpers) or a
+  server restart, because Node's module cache serves the old module.
+- Restart T3 once after creating or changing the `~/.t3/workflows` symlink so its watcher binds to the
+  new target.
+
+The version-specific evidence is recorded in [`docs/t3-workflow-api.md`](docs/t3-workflow-api.md).
+Version bumps are the reliable way to change a body that has unfinished runs; never remove a version
+with a live run.
+
+## Model policy
+
+Workflows name only two profiles. Which provider or model backs them is configuration, never workflow
+logic.
+
+| Profile | Used for |
+| --- | --- |
+| `primary` | Routine assessment, decomposition, planning, test writing, implementation, correction, verification. |
+| `strong` | Independent review, architectural reasoning, stagnation diagnosis and bounded escalation. |
+
+```json
+{
+  "profiles": {
+    "primary": {
+      "instanceId": "opencode",
+      "model": "<provider>/<routine-model>",
+      "fallbacks": [{ "instanceId": "opencode", "model": "<provider>/<fallback-model>" }]
+    },
+    "strong": {
+      "instanceId": "opencode",
+      "model": "<provider>/<strong-model>",
+      "options": [{ "id": "reasoningEffort", "value": "medium" }],
+      "fallbacks": [{ "instanceId": "opencode", "model": "<provider>/<fallback-model>" }]
     }
-  }' \
-  --key "pr-delivery/owner-repo-123-20261128"
+  },
+  "workflows": {}
+}
 ```
 
-Provider-specific work is isolated behind adapters:
+`instanceId` names the T3 runtime instance. `model` is an OpenCode `provider/model` slug. Resolution
+happens inside a journaled `models` step, so a running or paused run keeps the models it resolved even
+if the file changes later. The real file is never committed; [`docs/models.example.json`](docs/models.example.json)
+is the template.
 
-| Provider | Observation source | Failure logs | Infrastructure retry |
+### Precedence
+
+Highest first:
+
+1. **explicit invocation override** — `payload.models.<role>` for this run only.
+2. **workflow-specific configuration** — `workflows.<workflow>.<role>` in the config file.
+3. **the role's shared profile** — `profiles.primary` or `profiles.strong`.
+
+Unknown workflows and unknown roles are rejected, not ignored.
+
+### Fallbacks and escalation
+
+These are different mechanisms and should not be conflated:
+
+- **Availability fallback** is infrastructure. Ordered candidates behind a profile or override are tried
+  only for rate limits, exhausted quotas, model-access or authorization errors, unreachable providers,
+  and turns that died before completing. It is never triggered by incorrect code, a failing test, a
+  timeout or output that did not match its schema. The list is finite, so an identical fallback is one
+  bounded retry.
+- **A mutating session** is retried on a new model only when it left the worktree unchanged. If it left
+  changes or moved HEAD, the run blocks with `fallback-blocked` so a person can reconcile first.
+- **Escalation** is engineering judgment. The strong profile is called only for a concrete,
+  evidence-backed uncertainty, an evidence-backed architectural signal, or repeated attempts without
+  progress — and only at workflow-specific points with their own budgets.
+
+### Roles
+
+| Workflow | Roles |
+| --- | --- |
+| `codebase-analysis` | `explore` → primary, `analyze` → strong |
+| `issue-assess` | `assessment` → primary, `stronger` → strong |
+| `issue-decompose` | `decomposition` → primary, `assessment` → primary, `stronger` → strong |
+| `issue-implement` | `planning`, `tests`, `implementation`, `verification` → primary; `diagnosis` → strong |
+| `pr-prepare` | `correction` → primary, `diagnosis` → strong |
+
+## Verification and safety
+
+The invariants worth knowing before running anything mutating:
+
+- **One owner per resource.** Version-independent `T3.store` leases serialise runs per issue and per PR.
+  An expired lease is never taken over automatically; it returns an explicit manual-recovery blocker.
+- **Exact-head evidence.** CI must be observed on the commit being evaluated. Missing, pending, skipped,
+  neutral, cancelled, stale or unreadable evidence never counts as a pass.
+- **No silent overwrite.** A worktree must belong to the expected repository, be clean and be at the
+  expected commit. Caller-supplied worktrees are preserved unless cleanup is explicitly authorized.
+- **No forced merge.** No `--admin`, no force push, no protection bypass, and the merge is pinned to the
+  expected SHA.
+- **No false success.** A merge is confirmed by re-reading the PR, and the merged commit is verified by
+  CI before the run claims validation.
+- **Fail-closed ownership handoff.** The `issue-implement` phase marker is written only by deterministic
+  steps, so an incomplete implementation cannot become deliverable through the GitHub UI.
+
+### CI observation
+
+Provider-neutral observation is implemented for GitHub check runs and commit statuses, and
+GitHub Actions plus CircleCI have log and retry adapters. Other providers are read-only: a failure is
+reported with the evidence available, never assumed transient and never assumed passing.
+
+| Provider | Observed from | Failure logs | Infrastructure retry |
 | --- | --- | --- | --- |
-| GitHub Actions | GitHub check runs | `gh run view --log-failed` | `gh run rerun --failed` |
-| CircleCI | GitHub commit status / check | `circleci run get` / job output | `circleci workflow rerun --from-failed` |
-| Other commit statuses | GitHub commit status | description only | not supported; reported explicitly |
+| GitHub Actions | Check runs | `gh run view --log-failed` | `gh run rerun --failed` |
+| CircleCI | Commit status or check run | CircleCI CLI failure report | workflow rerun from failed |
+| Other statuses | Commit status | Description only | Unsupported, reported |
 
-All providers normalize into one observation model. Required checks must be observed on the exact
-head and pass; a synthetic PR merge commit is accepted for GitHub Actions only when its second parent
-is the head and its base is current.
+Only the GitHub Actions path has been exercised in live runs. CircleCI support is covered by
+deterministic tests and a recorded earlier implementation, not by a current live run.
 
-## Development
+## Validation
 
-Run the local decision tests:
+Deterministic tests cover the decision surface; live runs cover what tests cannot. Both are evidence,
+and the table says which is which.
 
-```sh
-node --test --experimental-strip-types tests/models.test.ts tests/issue-assess.test.ts tests/issue-assess.v7.test.ts tests/issue-decompose.test.ts tests/pr-delivery.test.ts tests/pr-delivery.ci.test.ts
-```
+| Area | Deterministic tests | Live runtime evidence | Not yet exercised live |
+| --- | --- | --- | --- |
+| Test suite | 239 passing ([command](#tests)) | — | — |
+| Model policy | 23 | Profile resolution, payload override, availability fallback | — |
+| `codebase-analysis` | Resolution only | Complete primary → strong run | — |
+| `issue-assess` | 49 | Read-only routing and readiness runs | — |
+| `issue-decompose` | 34 | Three preview runs, one accepted | Publication, native links, interrupted publish |
+| `issue-implement` | 101 | Two end-to-end campaigns, one corrected build | Third-party CI providers |
+| `pr-prepare` / `pr-merge` | 32 | Blocked-path probes and an earlier finalization implementation | Successful merge through the current `pr-merge` |
+| `pr-delivery` | Shared | Composition returning blockers | End-to-end delivery |
 
-The tests use temporary disposable Git repositories for diff, fingerprint, worktree-identity and
-commit/push recovery checks. They never run a target project's test suite.
+What that means in practice:
 
-Rules for changing a workflow:
+- `issue-implement` has the strongest evidence: a corrected-build campaign on a disposable repository
+  reached `ready` with five behavioral groups, three real RED → GREEN cycles, two legitimately
+  already-passing behaviors, every recorded commit an ancestor of the delivered head, and CI observed on
+  each exact SHA.
+- An **earlier** `ready` run from the same campaign is not presented as success. Its branch had lost the
+  earlier TDD commits after a resume defect, which is why recorded commits are now proven ancestors
+  before a group is trusted.
+- `pr-delivery` has exercised composition and the blocked path, not a live successful merge. The
+  refactored `pr-merge` reuses a finalization path that was validated in an earlier implementation.
+- Live evidence comes from private fixtures, so it is described rather than linked as publicly
+  reproducible proof.
 
-- Read [`AGENTS.md`](AGENTS.md) and [`docs/t3-workflow-api.md`](docs/t3-workflow-api.md) first.
-- Keep the procedure in TypeScript and model policy in the shared profiles.
-- Use T3 primitives; do not add an orchestration layer.
-- Never import from `effect`; `T3`, `Effect`, `Schema`, `Option`, `Duration` and `Schedule` are globals.
-- Only erasable TypeScript: no `enum`, `namespace` or parameter properties.
-- Put I/O, clock reads, randomness and store/API reads inside `step` or `onEnd`.
-- Keep primitive names unique within a run; loops need distinct names.
-- Bump `version` when changing a body that has unfinished runs, and keep the old version until those
-  runs end.
-- Accept the target project as payload; never hardcode a repository, branch or model id. Register
-  the workflow's roles in [`workflows/models/config.ts`](workflows/models/config.ts) and resolve them in one
-  journaled `models` step.
-
-`pr-delivery` is the current production-oriented workflow. Version 1 was retired after its last run
-ended blocked with no active, paused or awaiting-recovery run; its final state is preserved in
-[`archive/pr-delivery-v1-history.json`](archive/pr-delivery-v1-history.json). Version 2 keeps the
-journal-compatible version number.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-## Safety model
-
-`pr-delivery` is designed to fail closed:
-
-- **One owner per PR.** A version-independent `T3.store` lease blocks concurrent runs. An expired
-  lease is never taken over automatically; it returns an explicit manual-recovery blocker.
-- **No silent overwrite.** The worktree must belong to the expected repository, be clean and be at
-  the exact PR head. A caller-owned worktree is preserved.
-- **No deadlock by CLI.** Server-callback CLI operations such as `t3 project add` run asynchronously;
-  synchronous process calls are not used in the workflow path.
-- **No forced merge.** No `--admin`, no force-push, no protection bypass. A successful CLI exit is
-  verified against the actual PR state and merge commit.
-- **No false success.** Missing, pending, skipped, neutral, cancelled, stale or unreadable CI
-  evidence never counts as a pass.
-- **No unsafe cleanup.** Cleanup removes only a clean, workflow-owned, integrated worktree whose
-  remote branch has not advanced. Caller-owned worktrees require explicit authorization.
-- **No post-merge side effects.** The workflow does not deploy, migrate, publish, regenerate reports
-  or update roadmaps.
-
-A merged PR is not reported as fully validated unless the configured CI checks pass on the **merge commit**.
-Post-merge CI failure or an unverifiable integrated commit is reported explicitly.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-## Validation status
-
-Validated against T3 Code `v0.1.14-nightly.20261128.5385`:
-
-- **Discovery and hot reload:** a new file under `workflows/` became a startable workflow. A loaded
-  definition was not replaced by overwriting its file in place, and removing the file did not remove
-  the running definition until a restart; new paths with a bumped version were the reliable way to
-  validate changes without restarting. The catalog reload caveat is recorded in
-  [`docs/t3-workflow-api.md`](docs/t3-workflow-api.md).
-- **Central model configuration (2026-11-30):** `tests/models.test.ts` covers profile defaults,
-  invocation and workflow-specific precedence, missing profiles/files, malformed models, fallback
-  ordering, availability classification, bounded identical retries, mutating-session reconciliation
-  and a static check that every agent-driven definition resolves through the journaled `models` step
-  with no hardcoded provider id. The full local suite passes 114 tests. A live T3 probe resolved the
-  real `primary` profile and completed on instance `opencode` with model
-  `commandcode/deepseek/deepseek-v4.1-flash`; a second run with an explicit payload override used
-  `commandcode/deepseek/deepseek-v4.1-flash-fast`. The fallback probe `f4d5a85b855ecd6a3daaf29fe2e49c46`
-  failed over from an invalid model to `commandcode/deepseek/deepseek-v4.1-flash` and completed; the
-  identical-fallback probe `59a12b6545370a8080717640ac6fc626` made exactly two attempts and stopped.
-  No active, paused or awaiting-recovery workflow existed when the bodies changed, so no run's models
-  were altered.
-- **`codebase-analysis`:** a full primary → strong → report run completed with a schema-valid result.
-- **`issue-assess`:** 49 deterministic tests pass (14 for version 1, 35 for versions 7-9). Live
-  read-only runs routed #166 (Wayfinder) to `not-implementation-issue`, #355 to `requires-human`,
-  #141 to `needs-info` and #151 to `needs-triage`. Version 7 was validated on #343 and #143:
-  #343 returned `assessment-inconclusive` at high confidence in 182s (17 reported tool calls) because
-  the merged proof narrowed the promised fresh-browser claim without recorded authorization, even
-  though all three criteria were marked verified; #143 returned `needs-decomposition` at medium
-  confidence in 233s (24 tool calls) with `oversized` granularity, partial completion, contradictory
-  requirements and four slices carrying dependencies, external blockers and authorization. An
-  earlier DeepSeek assessment of #343 produced `already-implemented`; that result motivated the
-  criterion-level completion and authorization policy in version 7. The readiness correction was
-  validated on `aylesim/issue-implement-probe` issue #11 at `7d56f71`: run
-  `1ae0f19176e261366141db1a3e6da72a` executed `issue-assess@9` in 59s with nine reported tool
-  calls, kept every criterion `unverified`, kept requirements `sufficient`, kept the only open
-  question in `unresolvedQuestions`, and returned `ready` with high confidence. Earlier runs on the
-  same fixture exposed unrelated-PR matching and requirement-list handling, both fixed and covered
-  by deterministic tests.
-- **`issue-decompose` v2:** 34 deterministic tests pass, including semantic obligation coverage,
-  verbatim preservation, compound/negative/security/privacy/evidence obligations, already-verified
-  versus assigned work, intent markers, recovery decisions, publication replay, cycles, stale
-  assessments, duplicate prevention and label routing. Live read-only previews on ContextNetwork
-  #143 at base `b5df2e74`: `d6df61afbfbbd882a6a620be12ed7843` was correctly rejected as
-  `inconclusive` by the semantic audit (the RLS/insert path for an external Discovery was not
-  authorized, and a failing negative had no owning repair); `8e9cdcbeb878e4309a414dadcf6e4264`
-  passed the audit after one bounded revision with 9 verbatim obligations mapped to concrete
-  acceptance criteria across 6 slices; the final committed bytes (`525409048f0714a5a2b1ddf24a0da162`)
-  re-ran and were rejected as `inconclusive` because the product retriever cannot produce the
-  corpus's project and opportunity subjects as written. No GitHub issue was created or changed. Live publication,
-  native relationship creation and interrupted-run recovery were not exercised because no
-  disposable repository was available; the deterministic tests, read-only GraphQL introspection and
-  the intent/recovery logic are the evidence instead.
-- **`pr-prepare` / `pr-merge` decision logic:** 32 local tests pass, including provider-neutral CI
-  authority, merge-gate failures, attempt diffs, partial test resolution, lock ownership, cleanup and
-  commit/push recovery.
-- **Workflow discovery and composition:** `pr-prepare`, `pr-merge` and `pr-delivery` are all
-  registered. `pr-delivery` invoked `pr-prepare` as a child run and returned its blockers; `pr-merge`
-  also ran independently. These were blocked-path runtime probes, not a real merge.
-- **Finalization path:** post-merge CI verification and concurrent finalizations were validated on
-  merged PRs in the earlier implementation; the refactored `pr-merge` reuses that code but has not
-  been exercised through a live successful merge.
-- **Correction loop:** exercised by deterministic tests but not yet by a live failing PR with an
-  agent-produced correction. Do not treat it as production-validated until that run exists.
-- **`issue-implement` v1 (2026-12-01):** 101 deterministic tests cover eligibility, the cheap
-  pre-gate, assessment freshness, decomposed-parent exclusion, native blockers, ownership
-  reservation, plan validation and bounded revision, architectural signals, every escalation trigger
-  and budget, all RED verdicts including setup failures, test-only diffing, progress versus
-  stagnation, removed and skipped tests, semantic test review, stale-evidence invalidation, final
-  coverage fails-closed behavior, change-authorization handling, exact-commit CI reuse, the PR phase
-  marker and merge-gate isolation, the commit/recovery Git boundaries, and a source-level guard that
-  every helper the definition calls is imported.
-
-  Live validation used the disposable `aylesim/issue-implement-probe` repository (a three-file
-  JavaScript library with GitHub Actions running `node --test`). Evidence:
-
-  - **Complete successful run `8ae307b2a8b5312aec7ac57aca2374c1`:** outcome `ready`,
-    `readyForReview: true`, `nextWorkflow: pr-prepare`, in 6m22s. Three model calls, all
-    `commandcode/deepseek/deepseek-v4.1-flash` on the `primary` profile; **zero** escalations and
-    **zero** availability failures, so an ordinary implementation completed without invoking the
-    strong profile. Three remote CI executions on GitHub Actions. Its delivered branch, however,
-    contained only one remediation commit: the group-level RED/GREEN evidence below comes from run
-    `b2c94a57a3ab22e2f91a60a509fc52ad`. That resume defect is now fixed and covered by tests.
-  - **Real RED then GREEN (run `b2c94a57a3ab22e2f91a60a509fc52ad`):** group
-    `reject-non-string-input` recorded `red=expected-failure` at `d7328d1ed5` (three behavioral
-    tests executed and failed: `rejects a number…`, `rejects null…`, `rejects a non-string before
-    calling any of its string methods`) and `green=passing` at `5b6cf06db7` after a four-line guard
-    was added. Group `preserve-plain-string-slug` recorded `red=already-passing` at `ca786a3`: its
-    test passed immediately, so the workflow ran a read-only investigation, recorded the behavior as
-    already implemented and did **not** manufacture a RED cycle.
-  - **Produced code:** a pure `isStringValue` guard using a captured `String.prototype.valueOf`
-    brand check, so rejecting a value never invokes a method on it — an implementation of criterion
-    C4 that the plan did not prescribe. Delivered at `7754273d73`; PR #5 was marked ready only after
-    final verification reported every criterion `verified` and all six negative obligations
-    satisfied.
-  - **Delivery isolation, both directions:** `pr-prepare` returned `ready` for the `phase=ready` PR.
-    After rewriting the marker to `phase=incomplete`, both `pr-merge` runs returned
-    `blocked` with `implementation-incomplete:incomplete` — once while the PR was a draft, and again
-    after the draft flag was cleared by hand — and the PR stayed open and unmerged.
-  - **Fail-closed checks observed:** a RED pipeline whose intended test never executed (the
-    fixture's test command could not resolve the file) was rejected as RED evidence and retried
-    rather than implemented; an inconclusive assessment was refused before any model call for
-    implementation; a reused worktree left dirty by a cancelled run was refused instead of
-    overwritten; and an interrupted run's committed-but-unpushed state was recovered by its attempt
-    marker.
-
-  Three real defects were found only by running it and are fixed: `Schema.Struct` had no `.extend`;
-  `commitAndPush` trusted a stale `origin/<branch>` ref when the remote branch had been deleted; and
-  GitHub Actions log prefixes hid executed TAP tests from the shared parser, which made a genuinely
-  failing test look undiscovered. A fourth was a design flaw: the verdict treated an
-  issue-mandated change as unauthorized weakening, so verification now requires an explicit
-  authorization verdict per reported change. A fifth was found later by reading the delivered
-  commits: run `8ae307b2a8b5312aec7ac57aca2374c1` reported `ready` while its branch contained only a
-  single remediation commit, because a resumed run reloaded `verified` group records while its
-  worktree had been recreated from the base commit. Recorded RED and GREEN commits are now proven to
-  be ancestors of the branch head before a group is trusted, and stale groups are replayed. That
-  final run therefore overstates what it demonstrated: its **plan quality, RED/GREEN classification,
-  already-passing handling and escalation behaviour are supported by run `b2c94a57a3ab22e2f91a60a509fc52ad`
-  and the delivered commits**, but the `ready` outcome of `8ae307b2a8b5312aec7ac57aca2374c1` was
-  produced by a branch that had lost its earlier TDD commits.
-- **Corrected-build end-to-end validation (2026-12-01, run `60b72ed7f89aea80899cf21c5dda67fb`):** a
-  fresh issue on a clean baseline (`aylesim/issue-implement-probe#6`, permalink generation, five
-  acceptance criteria over a new module) reached `ready` with PR #10. Five behavioral groups; three
-  produced real RED→GREEN cycles (`g1`, `g3`, `g4`) and two were legitimately `already-passing`
-  (`g2`, `g5`, each recorded with a read-only investigation rather than a manufactured cycle). Every
-  recorded RED and GREEN commit is an ancestor of the delivered head `3f2ee801bc`, CI ran on each
-  exact SHA (RED failing, GREEN passing), and 23 CI executions were observed. All model usage was
-  `primary`; **zero** escalations and **zero** availability failures. The remediation commit
-  strengthened the two weakest tests and fixed a real source defect (`new Date(null)` returning the
-  epoch instead of throwing); verification recorded both as `strengthened` with concrete
-  justifications and no weakening.
-  The same campaign also exercised recovery live: run `72d9d9ed49b9418447a62a89dc0ba73b` was started
-  with five `verified` group records whose worktree and branch had been deleted. `verify-heads`
-  returned no reachable commits and all five groups were reset to `pending` with an explicit note, so
-  the run replayed instead of reporting ready.
-  This campaign is also what exposed the remaining defects: `validateReplan` was called but never
-  imported and paused the first run to reach replanning; a RED test that failed with
-  `Cannot find module` was accepted as `expected-failure` although its assertion never ran; and
-  semantic test review did not exist, so an assertion removed while the test name stayed could have
-  passed. All three are fixed and covered.
-
-- **Two runtime facts established during `issue-implement` development:** `Schema.Struct` has no
-  `.extend`, so a step's return schema must be declared in full; and an in-place body edit was not
-  picked up by the running server until it was restarted, confirming the documented reload caveat.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+Run ids, commit SHAs, defect history and per-workflow evidence are recorded in
+[`docs/validation.md`](docs/validation.md).
 
 ## Limitations
 
-- **GitHub only** for issue/PR integration (`gh`). CI observations come from GitHub check runs and
-  commit statuses; GitHub Actions and CircleCI have log/retry adapters, other providers are
-  read-only.
-- **Fork PRs are blocked.** The workflow pushes the head branch to `origin`, which is correct only
-  for same-repository branches.
-- **Skill loading is agent-reported.** T3 exposes no provider skill event. Skill availability is
-  verified on disk; whether the provider loaded it is recorded as `reported`, not `verified`.
-- **TDD red-to-green is partial.** Existing failing CI tests are verified red evidence; a separate
-  test-only commit followed by a fresh green session is not automated yet.
-- **`issue-implement` is GitHub-only and single-issue.** It implements one issue; the external
-  orchestrator that maintains several concurrent slots is out of scope. It cannot observe a provider
-  skill event, so skill loading is recorded as reported while availability is verified on disk.
-- **Branch protection may be unavailable.** Callers must state `branchProtection` and
-  `reviewsRequired` when GitHub cannot expose them; otherwise merge eligibility stays blocked.
-- **Cleanup does not remove temporary T3 project registrations.** It removes the worktree and local
-  branch only.
+- **GitHub only** for issues and pull requests, through `gh`. CI observation is provider-neutral, but
+  only GitHub Actions has live coverage.
+- **Fork pull requests are rejected.** The workflows push to `origin`, which is correct only for
+  same-repository branches.
+- **Language models are probabilistic.** Deterministic steps make the procedure reliable; they cannot
+  make a model's judgment correct. Every semantic conclusion is either verified by code or recorded as
+  a judgment.
+- **RED evidence depends on provider detail.** Without test identities, the workflow falls back to
+  normalised failure signatures and reports the limitation instead of inventing certainty.
+- **Skill loading is agent-reported.** T3 exposes no provider skill event, so availability is verified
+  on disk while loading is recorded as reported. Skill text is inlined into briefs so the method reaches
+  the model regardless.
+- **Branch protection may be unreadable.** When GitHub cannot expose protection or review policy,
+  callers must state it, otherwise merge eligibility stays blocked.
 - **Runs advance only while the T3 server that started them is alive.** A paused run waits for an
   operator; a cancelled run cannot resume.
+- **No strategic orchestration.** Choosing which issue or PR to work on, and running several at once, is
+  outside this repository.
+- **No `pr-review`, no `issue-triage`, no deployment.** Implementation stops at a review-ready PR, and
+  delivery stops after merge verification and cleanup.
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+## Documentation and development
 
-## Documentation
+- [`docs/issue-assess.md`](docs/issue-assess.md) — dimensions, completion evidence, outcomes, limitations.
+- [`docs/issue-decompose.md`](docs/issue-decompose.md) — decomposition contract, validation, semantic audit, publication and recovery.
+- [`docs/issue-implement.md`](docs/issue-implement.md) — inputs, TDD procedure, escalation, durable state, handoff.
+- [`docs/pr-delivery.md`](docs/pr-delivery.md) — inputs, memory, decision policy, merge gates, provider adapters.
+- [`docs/validation.md`](docs/validation.md) — runs, commits, defects and what remains unverified.
+- [`docs/t3-workflow-api.md`](docs/t3-workflow-api.md) — API notes verified against the installed build.
+- [`docs/models.example.json`](docs/models.example.json) — model configuration template.
+- [`AGENTS.md`](AGENTS.md) — repository rules for contributors and agents.
+- [`archive/README.md`](archive/README.md) — retired definitions kept out of the loader's path.
 
-- [`docs/issue-implement.md`](docs/issue-implement.md) — implementation inputs, TDD procedure,
-  eligibility, escalation policy, durable state, handoff and limitations.
-- [`docs/issue-decompose.md`](docs/issue-decompose.md) — decomposition contract, validation,
-  publication and recovery.
-- [`docs/issue-assess.md`](docs/issue-assess.md) — assessment inputs, context, outcomes and
-  limitations.
-- [`docs/pr-delivery.md`](docs/pr-delivery.md) — inputs, memory structure, decision policy, merge
-  gates and limitations.
-- [`docs/t3-workflow-api.md`](docs/t3-workflow-api.md) — API notes verified against the installed T3
-  build, including persistence, concurrency, agent behavior and version-specific findings.
-- [`AGENTS.md`](AGENTS.md) — repository rules for agents and contributors.
-- [`archive/README.md`](archive/README.md) — preserved definitions and retired history.
+### Tests
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+```sh
+node --test --experimental-strip-types tests/*.test.ts
+```
 
-## Contributing
+The suite uses temporary disposable Git repositories for diff, fingerprint, worktree-identity and
+commit recovery checks. It never runs a target project's test suite. This repository has no remote CI.
 
-This repository is intentionally small. Add a workflow only for a concrete need, keep it
-composable, and do not pre-build speculative workflows.
+### Changing a workflow
 
-1. Read the existing workflow and `docs/t3-workflow-api.md`.
-2. Write the procedure as a T3 workflow; keep model policy in the shared profiles.
-3. Add deterministic tests for the decision surface, using temporary repositories where Git is
-   involved.
-4. Run a real T3 run against a safe target and record what was actually validated.
+1. Read [`AGENTS.md`](AGENTS.md), then [`docs/t3-workflow-api.md`](docs/t3-workflow-api.md).
+2. Keep the procedure in TypeScript and model policy in the shared profiles. Do not add an orchestration
+   layer, event bus or scheduler.
+3. Use T3 primitives and only erasable TypeScript. Never import from `effect`; `T3`, `Effect`, `Schema`,
+   `Option`, `Duration` and `Schedule` are globals.
+4. Put I/O, clock reads, randomness and store or API access inside `step` or `onEnd`.
+5. Keep primitive names unique within a run; loops need distinct names.
+6. Bump `version` when changing a body that has unfinished runs, and keep the old version until they end.
+7. Add deterministic tests for the decision surface, then run a real workflow against a safe target and
+   record what was actually validated.
 
-Do not add a generic plugin architecture, dependency-injection framework, event bus, custom
-scheduler or workflow abstraction layer.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+Add a workflow only for a concrete need. Do not pre-build the speculative workflows named in the
+limitations.
 
 ## Acknowledgments
 
-- [T3 Code](https://t3.codes) and its durable workflow engine.
-- The README structure is adapted from
-  [othneildrew/Best-README-Template](https://github.com/othneildrew/Best-README-Template) (MIT).
-- Matt Pocock's engineering skills, used inside agent steps for diagnosis and test-driven work:
-  [`diagnosing-bugs`](https://github.com/mattpocock/skills) and `tdd`.
+- [T3 Code](https://t3.codes) and its native durable workflow engine.
+- Matt Pocock's engineering skills, inlined into agent briefs: [`diagnosing-bugs`](https://github.com/mattpocock/skills)
+  and `tdd`.
 - The r/DeepSeek post
   [*"You guys asked about my DSV4.1 Flash 1017 + Orca setup"*](https://www.reddit.com/r/DeepSeek/comments/1xg0ymi/you_guys_asked_about_my_dsv41_flash_1017_orca/)
   for the approach that inspired this collection.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+- The earlier README layout was adapted from
+  [othneildrew/Best-README-Template](https://github.com/othneildrew/Best-README-Template) (MIT); this
+  version redesigns it around the workflow architecture.
