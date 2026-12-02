@@ -670,7 +670,7 @@ export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRu
           (assessment.requirements.ambiguities.length > 0 || assessment.requirements.missingDecisions.length > 0)
         ) {
           limitations.push(
-            "The assessment declared requirements insufficient despite listing no blocking item, or the reverse; the structured evidence is inconsistent, so the requirement dimension is treated conservatively as blocking.",
+            "The assessment declared the requirements sufficient while listing a blocking ambiguity or missing decision; the structured evidence is inconsistent, so the requirement dimension is treated conservatively as blocking.",
           );
         }
         if (dimensions.decomposition.recommended && dimensions.decomposition.slices.length === 0) {
