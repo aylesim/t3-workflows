@@ -395,6 +395,18 @@ export interface OutcomeOptions {
   allowUnverifiedNewFeature?: boolean;
   /** Exploration stopped before the evidence was exhausted. */
   explorationExhausted?: boolean;
+  /**
+   * Assess the issue's evidence even when it carries no routing label.
+   *
+   * A routing label answers "who should look at this next?". It is not an
+   * assessment input. Without this option an unlabelled issue is answered
+   * `needs-triage` before any evidence is read, so a triage workflow that must
+   * decide the route can never obtain the requirements evidence it exists to
+   * produce: that is circular routing. `issue-triage` sets this and still
+   * applies its own deterministic eligibility gate; no label is applied to
+   * bypass anything. Default false keeps every existing caller unchanged.
+   */
+  labelIndependent?: boolean;
 }
 
 export function outcomeFromDimensions(
@@ -404,9 +416,16 @@ export function outcomeFromDimensions(
   options: OutcomeOptions = {},
 ): { outcome: Outcome; rationale: string } {
   if (routing.excluded) return { outcome: routing.outcome, rationale: routing.reason };
-  if (routing.kind === "needs-triage" || routing.kind === "unlabelled") return { outcome: "needs-triage", rationale: routing.reason };
-  if (routing.kind === "needs-info") return { outcome: "needs-info", rationale: routing.reason };
-  if (routing.kind === "ready-for-human") return { outcome: "requires-human", rationale: routing.reason };
+  if (!options.labelIndependent) {
+    if (routing.kind === "needs-triage" || routing.kind === "unlabelled") return { outcome: "needs-triage", rationale: routing.reason };
+    if (routing.kind === "needs-info") return { outcome: "needs-info", rationale: routing.reason };
+    if (routing.kind === "ready-for-human") return { outcome: "requires-human", rationale: routing.reason };
+  } else {
+    // An explicit needs-info or ready-for-human label is a human statement about
+    // the issue, not the absence of one; it keeps routing.
+    if (routing.kind === "needs-info") return { outcome: "needs-info", rationale: routing.reason };
+    if (routing.kind === "ready-for-human") return { outcome: "requires-human", rationale: routing.reason };
+  }
   if (dimensions.execution.blockers.includes("active-run") || dimensions.execution.blockers.includes("open-pull-request")) {
     return { outcome: "already-in-progress", rationale: "An active run or open pull request already covers this issue" };
   }

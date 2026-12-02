@@ -1016,11 +1016,13 @@ const ENTRY = new URL("../workflows/issue-triage.ts", import.meta.url);
 const CORE = new URL("../workflows/issue-triage/core.ts", import.meta.url);
 const CHILDREN = new URL("../workflows/shared/children.ts", import.meta.url);
 
-test("the definition invokes issue-assess v9 as a native child", async () => {
+test("the definition invokes the evidence-only assessment as a native child", async () => {
   const text = await readFile(DEFINITION, "utf8");
-  assert.match(text, /import \{ assessWorkflowV9 \} from "\.\.\/issue-assess\/definition-v9\.ts"/);
+  // Version 10 is the label-independent assessment that breaks circular routing.
+  assert.match(text, /import \{ assessWorkflowV10 \} from "\.\.\/issue-assess\/definition\.ts"/);
   assert.doesNotMatch(text, /from "\.\.\/issue-assess-v9\.ts"/, "must not import the top-level entry");
-  assert.match(text, /invoke\(\s*"assess",\s*assessWorkflowV9,/);
+  assert.doesNotMatch(text, /from "\.\.\/issue-assess\/definition-v9\.ts"/, "v9 keeps the label gate that causes circular routing");
+  assert.match(text, /invoke\(\s*"assess",\s*assessWorkflowV10,/);
   assert.match(text, /assessmentReadiness\(/);
   assert.match(text, /actionFromAssessment\(/);
 });

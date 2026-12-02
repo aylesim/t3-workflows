@@ -59,7 +59,7 @@ import {
   readIssueState,
   verifyRelationships,
 } from "../issue-decompose/github-v2.ts";
-import { assessWorkflowV9 } from "../issue-assess/definition-v9.ts";
+import { assessWorkflowV10 } from "../issue-assess/definition.ts";
 import {
   modelEntrySchema,
   modelSchema,
@@ -906,9 +906,14 @@ export const issueTriageWorkflow = workflow(
         );
       }
       if (!assessment) {
+        // Version 10 is the evidence-only assessment: it reads this issue's
+        // evidence even without a routing label, so unclassified backlog work
+        // is actually assessed instead of bouncing back as `needs-triage`
+        // before any evidence is gathered. It applies no label and decides no
+        // route here; `combineTriageAction` still requires its own `ready`.
         const ended = yield* invoke(
           "assess",
-          assessWorkflowV9,
+          assessWorkflowV10,
           {
             project: payload.project,
             repository: payload.repository,
