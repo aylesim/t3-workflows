@@ -97,6 +97,18 @@ Reading the diagram:
 All seven accept the target project as payload. Repository, issue and PR come from the input; model
 profiles come from one configuration file outside the repository.
 
+Contracts, in one line each:
+
+| Workflow | Input | Output |
+| --- | --- | --- |
+| `codebase-analysis` | project, question | typed report: findings, assessment, model attempts |
+| `issue-assess` | project, repository, issue | outcome, six dimensions, completion evidence, staleness keys |
+| `issue-decompose` | parent issue, optional fresh assessment | native sub-issues and edges, classified as actionable, blocked, needs-info or human-only |
+| `issue-implement` | assessed issue | review-ready PR, per-group RED/GREEN evidence, requirement coverage |
+| `pr-prepare` | PR, verification policy | `ready` at an exact head, or blockers with CI evidence |
+| `pr-merge` | PR, expected head, policy | merged, with delivery classified as validated, CI failed or unverified |
+| `pr-delivery` | PR, policy | the combined preparation and delivery result |
+
 > **Merging is authorized by invocation.** Starting `pr-merge` or `pr-delivery` means "merge this pull
 > request". There is no separate merge flag and no prepare-only mode in `pr-delivery`. Use `pr-prepare`
 > when you only want a readiness verdict.
@@ -138,9 +150,19 @@ else
 fi
 ```
 
-Restart T3 Code once so its watcher binds to the new target. After that, adding a workflow file is
-discovered without a restart; see [reload behaviour](#reload-behaviour) for the exception that matters
-when editing an already loaded definition.
+The four cases are handled distinctly: a missing path is created, a symlink that points elsewhere
+is replaced without touching its target, a symlink that already points here is left alone, and a real
+directory is renamed to `workflows.pre-repo` before the link is created. Nothing is deleted.
+
+Restart T3 Code once so its watcher binds to the new target, then confirm discovery:
+
+```sh
+t3 workflow list
+```
+
+The seven workflow names should appear. After that, adding a workflow file is discovered without a
+restart; see [reload behaviour](#reload-behaviour) for the exception that matters when editing an
+already loaded definition.
 
 ### 2. Configure models
 
@@ -248,6 +270,8 @@ t3 workflow start codebase-analysis \
   --key "codebase-analysis/auth"
 ```
 
+Definition: [`workflows/codebase-analysis.ts`](workflows/codebase-analysis.ts).
+
 ### issue-assess
 
 Read-only assessment of whether an issue is sufficiently defined, still relevant, appropriately sized
@@ -294,6 +318,8 @@ flowchart TB
   and contradictions do block, even when the summary claims the requirements are sufficient.
 - The result records `baseSha`, `issueUpdatedAt` and `issueRevision`. Downstream workflows must compare
   them; staleness is reported, not enforced here.
+
+Full contract: [`docs/issue-assess.md`](docs/issue-assess.md).
 
 ### issue-decompose
 
@@ -355,6 +381,8 @@ t3 workflow start issue-decompose \
   --input '{"project":"/absolute/path/to/project","repository":"owner/repo","issue":143,"publication":{"mode":"preview"}}' \
   --key "issue-decompose/owner-repo-143"
 ```
+
+Full contract: [`docs/issue-decompose.md`](docs/issue-decompose.md).
 
 ### issue-implement
 
@@ -464,6 +492,8 @@ t3 workflow start issue-implement \
   --key "issue-implement/owner-repo-42"
 ```
 
+Full contract: [`docs/issue-implement.md`](docs/issue-implement.md).
+
 ### pr-prepare
 
 Brings an existing PR to a verified, merge-ready state. It is the long-running correction loop: observe
@@ -515,6 +545,8 @@ t3 workflow start pr-prepare \
   --key "pr-prepare/owner-repo-123"
 ```
 
+Full contract: [`docs/pr-delivery.md`](docs/pr-delivery.md).
+
 ### pr-merge
 
 Deterministic and model-free. It runs no agent, and it deliberately revalidates everything instead of
@@ -560,6 +592,8 @@ t3 workflow start pr-merge \
   --key "pr-merge/owner-repo-123"
 ```
 
+Full contract: [`docs/pr-delivery.md`](docs/pr-delivery.md).
+
 ### pr-delivery
 
 A thin `T3.invoke` composition. It holds no lease of its own.
@@ -588,6 +622,8 @@ t3 workflow start pr-delivery \
             "verification":{"require":["test"],"branchProtection":"none","reviewsRequired":false}}' \
   --key "pr-delivery/owner-repo-123"
 ```
+
+Full contract: [`docs/pr-delivery.md`](docs/pr-delivery.md).
 
 ### Progress and stagnation
 
