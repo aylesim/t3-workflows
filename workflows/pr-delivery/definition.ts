@@ -2777,7 +2777,13 @@ export const deliveryWorkflow = workflow(
     yield* title(`PR #${payload.pullRequest}: delivery`);
     yield* tags(["pr-delivery"]);
 
-    const prepared = yield* invoke("prepare", prepareWorkflow, payload);
+    const prepared = yield* invoke("prepare", prepareWorkflow, {
+      ...payload,
+      // A review is correction input for pr-prepare. Forwarding it keeps the
+      // documented pr-delivery contract unchanged: callers that never set
+      // payload.review behave exactly as before.
+      ...(payload.review ? { review: payload.review } : {}),
+    });
     if (prepared.outcome !== "completed") {
       return makeResult(payload, "blocked", {
         blockers: [`prepare-${prepared.outcome}: ${prepared.reason ?? "no result"}`],
