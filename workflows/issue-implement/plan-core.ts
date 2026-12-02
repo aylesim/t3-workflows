@@ -134,6 +134,12 @@ export interface EligibilityFacts {
   state: string;
   openBlockedBy: number[];
   openChildren: number[];
+  /**
+   * Parent context. A GitHub parent is decomposition and organization, not an
+   * execution dependency: an open parent never blocks its child. The fields are
+   * carried so the planning brief can state the slice's place in the hierarchy,
+   * and the deterministic gates deliberately do not read them as a blocker.
+   */
   parentNumber: number | null;
   parentState: string | null;
   activeImplementation: Array<{ id: string; workflow: string; status: string }>;
@@ -228,13 +234,12 @@ export function deterministicEligibility(
       "The issue has open sub-issues; its requirements belong to them.",
     );
   }
-  if (facts.parentNumber !== null && facts.parentState && facts.parentState.toUpperCase() === "OPEN") {
-    return blocked(
-      "needs-decomposition",
-      `implement-parent:${facts.parentNumber}`,
-      "This issue is a slice of an open parent; implement the slice, not the parent.",
-    );
-  }
+  // An open parent is intentionally not a blocker. Hierarchy records how a
+  // parent was decomposed; only native blocked-by edges order execution. A
+  // child of an open parent is the actionable slice, and rejecting it would
+  // make the output of issue-decompose unimplementable until the parent closed.
+  // The target issue remains the implementation scope: sibling and parent
+  // requirements are context, never a silent expansion of that scope.
   if (facts.activeImplementation.length > 0) {
     const owner = facts.activeImplementation[0];
     return {

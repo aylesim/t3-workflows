@@ -40,6 +40,12 @@ import {
 } from "../workflows/issue-implement/ownership.ts";
 import { issueLeaseKey } from "../workflows/issue-implement/plan-core.ts";
 import { issueLeaseKey as decomposerIssueLeaseKey } from "../workflows/issue-decompose/decompose-core-v2.ts";
+import {
+  classifySlices,
+  labelsForSlice,
+  type ProposedPlan,
+  type ProposedSlice,
+} from "../workflows/issue-decompose/decompose-core-v2.ts";
 import { attemptDiff } from "../workflows/pr-delivery/engine-git.ts";
 import {
   looksLikeSetupFailure,
@@ -209,15 +215,60 @@ test("a decomposed parent is excluded even when labelled ready", () => {
   assert.ok(decision.blockers[0].startsWith("decomposed-parent:"));
 });
 
-test("a slice of an open parent is not implemented as the parent", () => {
+test("a leaf whose parent is open is implemented as the slice, not as the parent", () => {
+  // GitHub hierarchy is decomposition, not execution ordering: an open parent
+  // is not a dependency. Rejecting the child here contradicts the reason the
+  // old branch printed ("implement the slice, not the parent") and made the
+  // output of issue-decompose unimplementable while its parent stayed open.
   const decision = eligibility({ parentNumber: 7, parentState: "OPEN" });
-  assert.equal(decision.eligible, false);
-  assert.ok(decision.blockers.includes("implement-parent:7"));
+  assert.equal(decision.eligible, true, decision.reasons.join("; "));
+  assert.deepEqual(decision.blockers, []);
 });
 
 test("a sub-issue whose parent is closed remains eligible", () => {
   const decision = eligibility({ parentNumber: 7, parentState: "CLOSED" });
   assert.equal(decision.eligible, true);
+});
+
+test("a leaf of an open parent with an explicit open dependency stays blocked", () => {
+  // The parent is context; the native blocked-by edge is the dependency.
+  const decision = eligibility({ parentNumber: 7, parentState: "OPEN", openBlockedBy: [13] });
+  assert.equal(decision.eligible, false);
+  assert.equal(decision.outcome, "blocked-dependency");
+  assert.ok(decision.blockers.includes("blocked-by:#13"));
+});
+
+test("a target with open children is excluded even when it has its own parent", () => {
+  const decision = eligibility({ parentNumber: 7, parentState: "OPEN", openChildren: [31, 32] });
+  assert.equal(decision.eligible, false);
+  assert.equal(decision.outcome, "needs-decomposition");
+  assert.ok(decision.blockers[0].startsWith("decomposed-parent:"));
+});
+
+test("an inconclusive assessment blocks a leaf even when its parent is open", () => {
+  const decision = eligibility({
+    parentNumber: 7,
+    parentState: "OPEN",
+    assessmentOutcome: "assessment-inconclusive",
+  });
+  assert.equal(decision.eligible, false);
+  assert.equal(decision.outcome, "assessment-inconclusive");
+});
+
+test("ownership and duplicate-run safeguards still apply to a leaf of an open parent", () => {
+  const active = eligibility({
+    parentNumber: 7,
+    parentState: "OPEN",
+    activeImplementation: [{ id: "run-2", workflow: "issue-implement", status: "running" }],
+  });
+  assert.equal(active.outcome, "already-in-progress");
+  const foreign = eligibility({
+    parentNumber: 7,
+    parentState: "OPEN",
+    openPullRequests: [{ number: 42, isDraft: false, body: "no marker", headRefName: "x" }],
+  });
+  assert.equal(foreign.outcome, "already-in-progress");
+  assert.ok(foreign.blockers.includes("open-pull-request:42"));
 });
 
 test("wayfinder, wontfix, human and triage labels are excluded", () => {
@@ -1221,10 +1272,219 @@ test("the pre-gate passes a clean issue and defers assessment-dependent checks",
   assert.equal(gate.outcome, null);
 });
 
+test("the pre-gate passes a ready leaf whose parent is open", () => {
+  // The pre-gate runs before any model call. Rejecting here prevented a
+  // decomposed slice from ever reaching an assessment.
+  const gate = deterministicEligibility({
+    labels: ["ready-for-agent"],
+    state: "OPEN",
+    openBlockedBy: [],
+    openChildren: [],
+    parentNumber: 143,
+    parentState: "OPEN",
+    activeImplementation: [],
+    openPullRequests: [],
+    ownsPullRequest: false,
+  });
+  assert.equal(gate.eligible, true, gate.reasons.join("; "));
+  assert.equal(gate.outcome, null);
+});
+
+test("the pre-gate passes independent sibling slices of one open parent", () => {
+  const slice = (parentNumber: number) =>
+    deterministicEligibility({
+      labels: ["ready-for-agent"],
+      state: "OPEN",
+      openBlockedBy: [],
+      openChildren: [],
+      parentNumber,
+      parentState: "OPEN",
+      activeImplementation: [],
+      openPullRequests: [],
+      ownsPullRequest: false,
+    });
+  const first = slice(143);
+  const second = slice(143);
+  assert.equal(first.eligible, true);
+  assert.equal(second.eligible, true);
+});
+
+test("the pre-gate passes a nested leaf under open ancestors", () => {
+  // A slice of a slice: the parent chain carries many open ancestors and none
+  // of them is a dependency.
+  const gate = deterministicEligibility({
+    labels: ["ready-for-agent"],
+    state: "OPEN",
+    openBlockedBy: [],
+    openChildren: [],
+    parentNumber: 347,
+    parentState: "OPEN",
+    activeImplementation: [],
+    openPullRequests: [],
+    ownsPullRequest: false,
+  });
+  assert.equal(gate.eligible, true, gate.reasons.join("; "));
+});
+
+test("the pre-gate still excludes a decomposed parent that has its own open parent", () => {
+  const gate = deterministicEligibility({
+    labels: ["ready-for-agent"],
+    state: "OPEN",
+    openBlockedBy: [],
+    openChildren: [347],
+    parentNumber: 32,
+    parentState: "OPEN",
+    activeImplementation: [],
+    openPullRequests: [],
+    ownsPullRequest: false,
+  });
+  assert.equal(gate.eligible, false);
+  assert.equal(gate.outcome, "needs-decomposition");
+});
+
+test("the pre-gate tolerates an unreadable parent state without blocking the leaf", () => {
+  // The GraphQL fallback path reports parentNumber with a null state; an
+  // unknown parent state must not be read as an open dependency.
+  const gate = deterministicEligibility({
+    labels: ["ready-for-agent"],
+    state: "OPEN",
+    openBlockedBy: [],
+    openChildren: [],
+    parentNumber: 143,
+    parentState: null,
+    activeImplementation: [],
+    openPullRequests: [],
+    ownsPullRequest: false,
+  });
+  assert.equal(gate.eligible, true, gate.reasons.join("; "));
+});
+
+test("the ContextNetwork topology keeps its slices eligible and its blockers blocked", () => {
+  // Regression fixture from the real backlog where the defect was found
+  // (aylesim/ContextNetwork, read-only, 2026-12-02):
+  //   #143 open leaf, parent #32 open, every blocked-by CLOSED
+  //   #347 open leaf, parent #142 open, no blockers
+  //   #142 open parent of #347, blocked-by CLOSED
+  //   #344 open leaf, no parent, blocked-by #166 OPEN
+  //   #32   open parent of open children, itself a child of #1
+  // The numbers are fixture evidence, not production policy.
+  const fact = (input: {
+    parentNumber: number | null;
+    parentState: string | null;
+    openChildren?: number[];
+    openBlockedBy?: number[];
+    labels?: string[];
+  }) =>
+    deterministicEligibility({
+      labels: input.labels ?? ["ready"],
+      state: "OPEN",
+      openBlockedBy: input.openBlockedBy ?? [],
+      openChildren: input.openChildren ?? [],
+      parentNumber: input.parentNumber,
+      parentState: input.parentState,
+      activeImplementation: [],
+      openPullRequests: [],
+      ownsPullRequest: false,
+    });
+
+  // Leaves whose parents stay open while the slices are implemented.
+  assert.equal(fact({ parentNumber: 32, parentState: "OPEN" }).eligible, true);
+  assert.equal(fact({ parentNumber: 142, parentState: "OPEN" }).eligible, true);
+  // An explicit native dependency still blocks, whatever the hierarchy says.
+  assert.equal(
+    fact({ parentNumber: null, parentState: null, openBlockedBy: [166] }).outcome,
+    "blocked-dependency",
+  );
+  // A decomposed parent is still not implemented in place of its children.
+  assert.equal(
+    fact({ parentNumber: 1, parentState: "OPEN", openChildren: [130, 139, 140, 141, 142, 143, 146, 147] })
+      .outcome,
+    "needs-decomposition",
+  );
+  // Human routing is unaffected by the parent relationship.
+  assert.equal(
+    fact({ parentNumber: null, parentState: null, labels: ["ready-for-human"] }).outcome,
+    "requires-human",
+  );
+});
+
 test("the assessment gate still evaluates its own facts after the pre-gate passes", () => {
   const decision = eligibility({ assessmentOutcome: "needs-info" });
   assert.equal(decision.eligible, false);
   assert.equal(decision.outcome, "requires-human");
+});
+
+test("the assessment gate keeps an open-parent leaf eligible with a valid ready assessment", () => {
+  const decision = eligibility({
+    parentNumber: 143,
+    parentState: "OPEN",
+    assessmentOutcome: "ready",
+    granularity: "small",
+    requirementsStatus: "sufficient",
+  });
+  assert.equal(decision.eligible, true, decision.reasons.join("; "));
+  assert.deepEqual(decision.blockers, []);
+});
+
+test("an actionable slice published by issue-decompose passes the implementation pre-gate", () => {
+  // Contract with issue-decompose: a ready slice is labelled with the
+  // configured ready-for-agent labels, published as a native sub-issue of the
+  // still-open parent, and has no native blocker. That issue must be
+  // implementable; the two workflows were previously incompatible.
+  const slice: ProposedSlice = {
+    id: "search-ranking",
+    title: "Rank Search results against the rubric",
+    objective: "Return results ordered by the documented rubric.",
+    scope: ["Search ranking"],
+    exclusions: ["Search indexing"],
+    acceptanceCriteria: ["Results are ordered by rubric score"],
+    requirementsCovered: ["C1"],
+    constraints: ["Reuse the existing scorer"],
+    verification: ["Remote CI covers the ranking behavior"],
+    dependencies: [],
+    existingBlockers: [],
+    humanAuthorization: [],
+    externalBlockers: [],
+    affectedAreas: ["src/search"],
+    changesSharedInterface: false,
+    specStatus: "ready",
+    needsInfoReason: "",
+    reuseIssue: null,
+  };
+  const plan: ProposedPlan = {
+    summary: "Two independent slices",
+    criteria: [{ id: "C1", text: "Results are ordered by the rubric" }],
+    coverage: [
+      {
+        criterionId: "C1",
+        obligationId: "results-ordered",
+        obligation: "Results are ordered by the rubric",
+        kind: "positive",
+        status: "assigned",
+        sliceId: slice.id,
+        acceptanceCriterion: "Results are ordered by rubric score",
+        evidence: [],
+      },
+    ],
+    slices: [slice],
+    unresolvedRequirements: [],
+    confidence: "high",
+    notes: "Slices are independent.",
+  };
+  assert.deepEqual(classifySlices(plan).actionable.map((entry) => entry.id), [slice.id]);
+
+  const gate = deterministicEligibility({
+    labels: labelsForSlice(slice),
+    state: "OPEN",
+    openBlockedBy: [],
+    openChildren: [],
+    parentNumber: 143,
+    parentState: "OPEN",
+    activeImplementation: [],
+    openPullRequests: [],
+    ownsPullRequest: false,
+  });
+  assert.equal(gate.eligible, true, gate.reasons.join("; "));
 });
 
 test("a deleted remote branch is not mistaken for an advanced one", async () => {

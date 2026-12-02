@@ -161,7 +161,7 @@ Required: `project`, `repository`, `issue`.
 | --- | --- |
 | `ready` | Every planned behavior reached remotely verified evidence and final verification confirmed every requirement. `readyForReview` is true only when the PR was actually marked ready. |
 | `already-implemented` | The assessment reports the requirements already satisfied; nothing was implemented. |
-| `needs-decomposition` | The issue has open sub-issues, is a slice of an open parent, is oversized, or the assessment recommends slices. |
+| `needs-decomposition` | The issue has open sub-issues, is oversized, or the assessment recommends slices. |
 | `blocked-dependency` | A native blocked-by relationship is open. |
 | `requires-human` | Wayfinder, wontfix, needs-info, needs-triage, ready-for-human, or an unresolved product decision. |
 | `assessment-inconclusive` | The assessment could not run, became stale, or its dimensions disagree. |
@@ -182,9 +182,17 @@ The workflow rejects, before any model call and with a typed blocker:
 - Wayfinder, wontfix, needs-triage, needs-info and ready-for-human labels;
 - issues with an open native blocked-by relationship (a ready label is never a
   dependency check);
-- parents with open sub-issues, and slices of an open parent;
+- parents with open sub-issues;
 - issues with an active implementation run or an unowned open pull request;
 - issues another run currently leases.
+
+A slice of an open parent is **not** rejected. A GitHub parent records how the
+work was decomposed; native blocked-by edges order execution. A leaf whose parent
+is open is implemented as the slice, and the target issue remains the
+authoritative implementation scope: parent and sibling requirements are context
+and never expand it. The decomposed parent itself is still excluded by the open
+sub-issue rule, so the workflow never implements a parent in place of its
+children.
 
 After the assessment exists it additionally rejects
 
@@ -419,9 +427,10 @@ node --test --experimental-strip-types tests/issue-implement.test.ts
 ```
 
 The suite covers the deterministic surface: eligibility, the cheap pre-gate,
-assessment freshness, decomposed-parent exclusion, native blockers, ownership
-reservation, plan validation and revision safety, architectural signals,
-escalation triggers, thresholds, budgets and duplicate suppression, every RED
+assessment freshness, decomposed-parent exclusion, open-parent slice eligibility,
+native blockers, ownership reservation, plan validation and revision safety,
+architectural signals, escalation triggers, thresholds, budgets and duplicate
+suppression, every RED
 verdict, test-only diffing, progress versus stagnation, removed and skipped
 tests, final coverage fails-closed behavior, exact-commit CI reuse, the PR phase
 marker and delivery isolation, and the commit/recovery Git boundaries.
