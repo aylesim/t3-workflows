@@ -94,3 +94,17 @@ test("the lifecycle declares its own implementation PR as not-foreign work", asy
   const assess = withoutComments(await readFile(ASSESS, "utf8"));
   assert.match(assess, /ignorePullRequests:\s*Schema\.optional\(/);
 });
+
+test("every helper called by the merge reconciliation is defined", async () => {
+  // post-merge issue reconciliation had never run live; the first real merge
+  // paused it with `jsonOf is not defined`.
+  const source = withoutComments(await readFile(DEFINITION, "utf8"));
+  for (const name of ["jsonOf"]) {
+    if (!new RegExp(`\\b${name}<`).test(source) && !new RegExp(`\\b${name}\\(`).test(source)) continue;
+    assert.match(
+      source,
+      new RegExp(`function ${name}[<(]`),
+      `${name} is called by the merge reconciliation and must be defined`,
+    );
+  }
+});

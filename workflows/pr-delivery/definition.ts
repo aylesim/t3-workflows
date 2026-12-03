@@ -527,6 +527,15 @@ const OkSchema = Schema.Struct({ ok: Schema.Boolean });
 const WrittenSchema = Schema.Struct({ key: Schema.String, createdAt: Schema.String });
 const RegistrationSchema = Schema.Struct({ registered: Schema.Boolean, detail: Schema.String });
 
+/** Parse a `gh --json` payload, or undefined when it is not JSON. */
+function jsonOf<T>(text: string): T | undefined {
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return undefined;
+  }
+}
+
 function io<A>(fn: (signal: AbortSignal) => Promise<A>) {
   return Effect.tryPromise({ try: fn, catch: (error: unknown) => String(error) });
 }
