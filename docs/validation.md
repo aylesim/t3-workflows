@@ -155,10 +155,21 @@ That closes the composed path
 `triage → assess → implement → review → prepare → approve → merge → verify` with
 real child workflows, real CI and a real merge.
 
+The composed run then completed with **`outcome: "delivered"`**, `mode: "merge"`,
+`stage: "verify"`, `mergeCommit 8dab185cb7`, `verification.integrated: true` and
+`state: passing`, and `childRuns` recording one completed child per stage
+(`issue-triage`, `issue-assess`, `pr-review`, `pr-prepare`, `pr-merge`). That is
+the full lifecycle demonstrated natively on one issue.
+
+Two further latent defects surfaced only at that boundary and are fixed:
+`gh pr edit --body-file -` received no stdin (`execAsync` declared `input` and
+never wrote it), and the post-merge issue reconciliation called an undefined
+`jsonOf`.
+
 **Not exercised live:** the correction loop inside `issue-delivery` itself (the
 same `pr-prepare` mechanism was validated directly, above); triage residual
-sub-issue creation; and a composed post-merge run whose integrated verification
-fails. `issue-delivery` reports a failure there as blocked, not as delivery.
+sub-issue creation; a composed post-merge run whose integrated verification
+fails; a composed run that decomposes instead of implementing.
 
 ### Verification of the file-order constraint
 
