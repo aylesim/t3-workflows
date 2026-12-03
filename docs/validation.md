@@ -128,17 +128,25 @@ Exact-head rejection:
   in-flight work and blocked on its own parent;
 - `ignoreRuns` is now accepted by `issue-triage` and `issue-implement` (the
   pattern `issue-assess` already had) and propagated through the child chain;
-- the next run executed `triage → assess → implement` natively; `issue-implement`
-  produced a real draft PR (#5) with validated planning, a pushed RED commit and
-  **one completed RED/GREEN cycle on remote CI (`anchor-type-guard`, CI green)**;
-- the run was still in flight when this page was written. The composition,
-  child invocation, evidence passing and ownership hand-off are demonstrated;
-  the full review → correct → prepare → merge tail of one delivery run is not.
+- the next run executed `triage → assess → implement` natively;
+- `issue-implement` completed `ready` and produced pull request #5 at
+  `43a58d0acb`, `readyForReview: true`, with **two TDD groups both
+  `expected-failure` RED then `passing` GREEN on remote CI**, 13 CI executions,
+  a hostile-object negative requirement and final verification that found every
+  criterion covered;
+- the composed run then moved to its `review` stage and invoked `pr-review`
+  against that PR — the full chain triage → assess → implement → review ran as
+  child workflows, with evidence passed between them.
+
+The delivery run was still in its review stage when this page was written. The
+composition, child invocation, evidence passing and ownership hand-off are
+demonstrated end to end up to review; the review → correct → prepare → merge tail
+of one **composed** run is not.
 
 **Not exercised live:** a complete `issue-delivery` run reaching `delivered` or
 `reviewed`; the correction loop inside `issue-delivery` itself (the same
 `pr-prepare` mechanism was validated directly, above); triage residual sub-issue
-creation; `issue-deliver` merge mode; post-merge integrated verification of a
+creation; `issue-delivery` merge mode; post-merge integrated verification of a
 composed delivery.
 
 ### Verification of the file-order constraint
