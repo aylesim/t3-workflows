@@ -243,6 +243,45 @@ installed `app.asar`, in addition to the official authoring skill:
   `commandcode/deepseek/deepseek-v4.1-flash`, and completed. The identical-fallback probe
   `59a12b6545370a8080717640ac6fc626` made exactly two attempts and stopped.
 
+### Verified while composing the lifecycle (2026-12-02/03)
+
+- **Definition files are evaluated in file-name order, and `(name, version)` must be
+  unique across entries.** A definition module imported by two entries is executed
+  once and cached by whichever entry loads first; the second entry executes it again
+  and the loader reports `X@N is defined twice, in a.ts and b.ts`. A composing
+  workflow's entry file must therefore sort after every child entry whose definition
+  module it imports. `workflows/zz-issue-delivery.ts` exists for this reason; the
+  file name is not the workflow name.
+- **A missing routing label was an assessment input.** `issue-assess` v9 answered
+  `needs-triage` for an unlabelled issue before reading evidence, which made any
+  triage workflow circular. Version 10 keeps 7–9 unchanged and reads the evidence
+  with a missing label treated as routing information only.
+- **A composing parent blocks its own children.** `issue-triage` and
+  `issue-implement` counted an active parent run on the same subject as in-flight
+  implementation work. Both now accept `ignoreRuns`, the exclusion `issue-assess`
+  already had, and a composer must pass its run id and forward it further.
+- **A review can reject a green pull request with a real defect.** A native
+  `pr-review` run on a passing PR produced two blocking findings (a host-timezone
+  parse and a native `TypeError` escaping before an exact-message guard) with
+  concrete file and line evidence.
+- **A correction from review runs before the first CI observation.** The
+  `pr-prepare` `review` field is the evidence for that round; the attempt record's
+  `before` observation is therefore nullable, and a run that changes nothing blocks
+  with `review-findings-unaddressed` instead of reporting ready.
+- **`pr-merge` refuses a superseded head through `expectedHead`**, returning
+  `blocked` with `["head-changed"]` and leaving the PR open. This is the boundary
+  that makes an approval bound to a commit, not to a pull request.
+- **`Schema.NullOr` is required for an optional observation field.** A nullable
+  field written as `Schema.Struct` pauses the run when the stored value has `null`.
+- **An isolated second server is a valid runtime harness.** `t3 serve --base-dir
+  <tmp> --port <port>` with `T3CODE_WORKFLOWS` pointing at a checkout runs, stores
+  and journals independently of the user's desktop server. Provider settings and
+  the `opencode` instance had to be copied into that base directory; a fresh home
+  reports `Provider instance "opencode" is disabled for project`.
+- **`t3 project add` needs `--base-dir` after the subcommand** when driving an
+  isolated server, and a workflow that registers a project resolves the CLI from
+  `T3_BIN` first.
+
 ## Repository-specific decisions
 
 - `~/.t3/workflows` is a **directory symlink** to `workflows/`. T3 watches that path, so new files are

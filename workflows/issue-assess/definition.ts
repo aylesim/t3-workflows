@@ -64,6 +64,8 @@ export const Payload = Schema.Struct({
   maxComments: Schema.optional(Schema.Number),
   /** Run ids a composing workflow excludes from its own active-run check. */
   ignoreRuns: Schema.optional(Schema.Array(Schema.String)),
+  /** Pull requests owned by the caller's own implementation; not foreign work. */
+  ignorePullRequests: Schema.optional(Schema.Array(Schema.Number)),
   requirements: Schema.optional(
     Schema.Struct({ acceptanceHeadings: Schema.optional(Schema.Array(Schema.String)) }),
   ),
@@ -489,7 +491,7 @@ function strongerBrief(input: {
 
 export type ReadinessRules = "legacy" | "current";
 
-export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRules) =>
+export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRules, labelIndependent = false) =>
   Effect.fn(function* (payload, run) {
     yield* title(`Assess issue #${payload.issue}: ${payload.repository}`);
     yield* tags(["issue-assess"]);
@@ -566,7 +568,10 @@ export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRu
       ...(payload.labels?.wayfinderPrefix ? { wayfinderPrefix: payload.labels.wayfinderPrefix } : {}),
     };
     const labelRouting = routeLabels(context.labels, mapping);
-    const openPr = context.pullRequests.find((pr) => pr.state === "OPEN");
+    const ignoredPullRequests = new Set(payload.ignorePullRequests ?? []);
+    const openPr = context.pullRequests.find(
+      (pr) => pr.state === "OPEN" && !ignoredPullRequests.has(pr.number),
+    );
     const openDependency = context.linkedIssues.find(
       (issue) => issue.relation === "dependency" && issue.state === "OPEN",
     );
@@ -577,6 +582,15 @@ export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRu
       if (activeRuns.length > 0) return { kind: labelRouting.routing.kind, outcome: "already-in-progress" as const, reason: "Another T3 run is active for this issue", excluded: false };
       if (openPr) return { kind: labelRouting.routing.kind, outcome: "already-in-progress" as const, reason: `Open pull request #${openPr.number} references this issue`, excluded: false };
       if (openDependency) return { kind: labelRouting.routing.kind, outcome: "blocked-dependency" as const, reason: `Open dependency #${openDependency.number}`, excluded: false };
+      if (labelIndependent) {
+        // Evidence-only mode: a missing routing label is not an assessment
+        // input, so only an explicit human statement stops the assessment. The
+        // caller owns the eligibility gate; this workflow claims no route.
+        if (["needs-info", "ready-for-human", "wontfix"].includes(labelRouting.routing.kind)) {
+          return labelRouting.routing;
+        }
+        return null;
+      }
       if (["needs-triage", "needs-info", "ready-for-human", "wontfix"].includes(labelRouting.routing.kind)) {
         return labelRouting.routing;
       }
@@ -660,6 +674,7 @@ export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRu
         const decided = outcomeFromDimensions(dimensions, labelRouting.routing, completionOverall, {
           allowUnverifiedNewFeature: readinessRules === "current",
           explorationExhausted: explorationWasExhausted,
+          labelIndependent,
         });
         outcome = decided.outcome;
         rationale = `${decided.rationale}. ${assessment.relevance.rationale}`.trim();
@@ -929,6 +944,21 @@ export const assessWorkflowV8 = workflow(
   "issue-assess",
   { version: 8, payload: Payload, returns: ResultSchema },
   bodyFor(true, "current"),
+);
+
+/**
+ * Version 10 is the evidence-only assessment used by `issue-triage`.
+ *
+ * It reads the issue and its evidence even when the issue carries no routing
+ * label, because a missing label is not an assessment input. It applies no
+ * label and grants no implementation authorization; the caller keeps its own
+ * eligibility gate. Versions 7–9 keep their original routing behaviour, so a
+ * stored journal replays exactly as before.
+ */
+export const assessWorkflowV10 = workflow(
+  "issue-assess",
+  { version: 10, payload: Payload, returns: ResultSchema },
+  bodyFor(true, "current", true),
 );
 
 export const assessWorkflows = [assessWorkflowV7, assessWorkflowV8];

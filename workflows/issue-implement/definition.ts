@@ -253,6 +253,12 @@ const Payload = Schema.Struct({
   ),
   maxLinkedIssues: Schema.optional(Schema.Number),
   maxComments: Schema.optional(Schema.Number),
+  /**
+   * Run ids a composing workflow excludes from its own active-run check. A
+   * parent lifecycle is not in-flight implementation work; without this the
+   * composing run would block its own implementation child.
+   */
+  ignoreRuns: Schema.optional(Schema.Array(Schema.String)),
 });
 
 const CriterionSchema = Schema.Struct({
@@ -1761,7 +1767,7 @@ function budgetStep(input: {
 // Workflow.
 // ---------------------------------------------------------------------------
 
-export default workflow(
+export const implementationWorkflow = workflow(
   "issue-implement",
   {
     version: 1,
@@ -1953,10 +1959,12 @@ export default workflow(
       ),
     }, Effect.gen(function* () {
       const rows = yield* runs({ subject: `https://github.com/${payload.repository}/issues/${payload.issue}` });
+      const ignored = new Set(payload.ignoreRuns ?? []);
       return rows
         .filter(
           (candidate: any) =>
             candidate.id !== run.id &&
+            !ignored.has(candidate.id) &&
             ["running", "waiting", "paused"].includes(candidate.status) &&
             candidate.workflow !== "issue-assess" &&
             candidate.workflow !== "issue-decompose",
@@ -4134,3 +4142,5 @@ function redSupportOf(testsValue: any, changed: string[]): string[] {
   const declared: string[] = Array.isArray(testsValue.supportFiles) ? testsValue.supportFiles : [];
   return declared.filter((file) => changed.includes(file));
 }
+
+export default implementationWorkflow;

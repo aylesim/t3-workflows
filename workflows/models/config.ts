@@ -87,6 +87,19 @@ export const WORKFLOW_ROLES: Record<string, Record<string, string>> = {
     explore: "primary",
     analyze: "strong",
   },
+  // Independent review reserves the strong profile by default: it is the only
+  // stage asked to challenge an implementer rather than produce work.
+  "pr-review": {
+    review: "strong",
+  },
+  // Ordinary triage is a routing decision, not an architectural one. It uses
+  // the primary profile; escalation is exceptional, never mandatory.
+  "issue-triage": {
+    triage: "primary",
+    stronger: "strong",
+  },
+  // issue-delivery composes child workflows and starts no agent of its own, so
+  // it deliberately has no model role. Its models arrive through child payloads.
 };
 
 /**
