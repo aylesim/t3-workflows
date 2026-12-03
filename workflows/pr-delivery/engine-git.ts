@@ -27,7 +27,7 @@ const DEFAULT_TIMEOUT = 120_000;
 
 export function execAsync(command: string, args: string[], options: ExecOptions = {}): Promise<ExecResult> {
   return new Promise((resolvePromise) => {
-    execFile(
+    const child = execFile(
       command,
       args,
       {
@@ -55,6 +55,14 @@ export function execAsync(command: string, args: string[], options: ExecOptions 
         resolvePromise({ ok: true, stdout: out, stderr: err });
       },
     );
+    // `input` was declared but never written: a command such as
+    // `gh pr edit --body-file -` read an empty stdin and failed, which blocked
+    // the merge that adds a closing reference. Always close stdin so a command
+    // that reads it does not wait, and write the caller's bytes when given.
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(options.input ?? "");
+    }
   });
 }
 

@@ -24,7 +24,7 @@ import {
   type Observation,
   type TestRecord,
 } from "../workflows/pr-delivery/engine-logic.ts";
-import { attemptDiff, commitAndPush, inspectWorktree, prDiff } from "../workflows/pr-delivery/engine-git.ts";
+import { attemptDiff, commitAndPush, execAsync, inspectWorktree, prDiff } from "../workflows/pr-delivery/engine-git.ts";
 
 function check(name: string, bucket: CheckResult["bucket"], required = true): CheckResult {
   return { name, bucket, required };
@@ -445,4 +445,20 @@ test("the PR lock key is normalized and independent of the workflow version", ()
   assert.equal(prLockKey("Owner/Repo.git", 7), prLockKey("owner/repo", 7));
   assert.equal(prLockKey("owner/repo", 7), "pr-delivery/locks/owner/repo#7");
   assert.ok(!prLockKey("owner/repo", 7).includes("v2"));
+});
+
+test("execAsync writes the caller's input to the command's stdin", async () => {
+  // `gh pr edit --body-file -` reads stdin. `input` was declared but never
+  // written, so adding a closing reference failed at the merge boundary.
+  const result = await execAsync(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], {
+    input: "closing reference body\n",
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.stdout, "closing reference body");
+});
+
+test("execAsync closes stdin for a command that does not read it", async () => {
+  const result = await execAsync(process.execPath, ["-e", "process.stdout.write('done')"]);
+  assert.equal(result.ok, true);
+  assert.equal(result.stdout, "done");
 });
