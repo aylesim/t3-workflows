@@ -64,6 +64,8 @@ export const Payload = Schema.Struct({
   maxComments: Schema.optional(Schema.Number),
   /** Run ids a composing workflow excludes from its own active-run check. */
   ignoreRuns: Schema.optional(Schema.Array(Schema.String)),
+  /** Pull requests owned by the caller's own implementation; not foreign work. */
+  ignorePullRequests: Schema.optional(Schema.Array(Schema.Number)),
   requirements: Schema.optional(
     Schema.Struct({ acceptanceHeadings: Schema.optional(Schema.Array(Schema.String)) }),
   ),
@@ -566,7 +568,10 @@ export const bodyFor = (ignoreAnalysisRuns: boolean, readinessRules: ReadinessRu
       ...(payload.labels?.wayfinderPrefix ? { wayfinderPrefix: payload.labels.wayfinderPrefix } : {}),
     };
     const labelRouting = routeLabels(context.labels, mapping);
-    const openPr = context.pullRequests.find((pr) => pr.state === "OPEN");
+    const ignoredPullRequests = new Set(payload.ignorePullRequests ?? []);
+    const openPr = context.pullRequests.find(
+      (pr) => pr.state === "OPEN" && !ignoredPullRequests.has(pr.number),
+    );
     const openDependency = context.linkedIssues.find(
       (issue) => issue.relation === "dependency" && issue.state === "OPEN",
     );

@@ -12,6 +12,8 @@ import { test } from "node:test";
 const DEFINITION = fileURLToPath(new URL("../workflows/issue-delivery/definition.ts", import.meta.url));
 const CORE = fileURLToPath(new URL("../workflows/issue-delivery/core.ts", import.meta.url));
 const REVIEW = fileURLToPath(new URL("../workflows/pr-review/definition.ts", import.meta.url));
+const TRIAGE = fileURLToPath(new URL("../workflows/issue-triage/definition.ts", import.meta.url));
+const ASSESS = fileURLToPath(new URL("../workflows/issue-assess/definition.ts", import.meta.url));
 
 function withoutComments(text: string): string {
   return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
@@ -79,4 +81,16 @@ test("the review child accepts the CI summary the lifecycle can supply", async (
     /checks:\s*Schema\.optional\(/,
     "a caller-supplied CI observation may carry only a summary",
   );
+});
+
+test("the lifecycle declares its own implementation PR as not-foreign work", async () => {
+  // A stale triage/assessment re-derivation counted the recorded implementation
+  // PR as in-flight foreign work and blocked the lifecycle on its own delivery.
+  const source = withoutComments(await readFile(DEFINITION, "utf8"));
+  const passes = [...source.matchAll(/ignorePullRequests:\s*discoveredPullRequest/g)];
+  assert.ok(passes.length >= 2, "triage and assessment must both receive the owned PR");
+  const triage = withoutComments(await readFile(TRIAGE, "utf8"));
+  assert.match(triage, /ignorePullRequests:\s*Schema\.optional\(/);
+  const assess = withoutComments(await readFile(ASSESS, "utf8"));
+  assert.match(assess, /ignorePullRequests:\s*Schema\.optional\(/);
 });

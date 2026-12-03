@@ -147,6 +147,12 @@ const Payload = Schema.Struct({
    * without this the composing run blocks its own triage child.
    */
   ignoreRuns: Schema.optional(Schema.Array(Schema.String)),
+  /**
+   * Pull requests that belong to this issue's own implementation. A composing
+   * lifecycle resumes that PR; counting it as foreign in-flight work would make
+   * the lifecycle block on its own delivery.
+   */
+  ignorePullRequests: Schema.optional(Schema.Array(Schema.Number)),
 });
 
 // ---------------------------------------------------------------------------
@@ -809,8 +815,9 @@ export const issueTriageWorkflow = workflow(
     const mergedPullRequests = context.base.pullRequests
       .filter((pr) => pr.state === "MERGED" && pr.mergedAt)
       .map((pr) => ({ number: pr.number, title: pr.title, mergedAt: pr.mergedAt }));
+    const ignoredPullRequests = new Set(payload.ignorePullRequests ?? []);
     const openPullRequests = context.base.pullRequests
-      .filter((pr) => pr.state === "OPEN")
+      .filter((pr) => pr.state === "OPEN" && !ignoredPullRequests.has(pr.number))
       .map((pr) => pr.number);
 
     const dependencyResult = collectDependencies({
@@ -936,6 +943,7 @@ export const issueTriageWorkflow = workflow(
             // already named: a lifecycle waiting on this child is not in-flight
             // implementation work, and assessment must not block on it either.
             ignoreRuns: [run.id, ...(payload.ignoreRuns ?? [])],
+            ignorePullRequests: payload.ignorePullRequests ?? [],
             exploration: { timeoutMinutes },
             agent: { runtimeMode, timeout: `${timeoutMinutes} minutes` },
           },

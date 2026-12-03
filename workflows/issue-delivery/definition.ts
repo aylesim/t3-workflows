@@ -1022,6 +1022,8 @@ export const issueDeliveryWorkflow = workflow(
           // This lifecycle run is not in-flight implementation work; without
           // this the child triage would block on its own parent.
           ignoreRuns: [run.id],
+          // This issue's own implementation PR is resumed, not foreign work.
+          ignorePullRequests: discoveredPullRequest ? [discoveredPullRequest] : [],
         },
         { key },
       );
@@ -1086,6 +1088,8 @@ export const issueDeliveryWorkflow = workflow(
           docs: payload.docs,
           requirements: payload.requirements,
           ignoreRuns: [run.id],
+          // This issue's own implementation PR is resumed, not foreign work.
+          ignorePullRequests: discoveredPullRequest ? [discoveredPullRequest] : [],
           exploration: { timeoutMinutes: 20, advisoryToolCalls: 60 },
           agent: { runtimeMode },
         },
