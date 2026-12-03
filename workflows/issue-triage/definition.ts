@@ -141,6 +141,12 @@ const Payload = Schema.Struct({
   ),
   maxLinkedIssues: Schema.optional(Schema.Number),
   maxComments: Schema.optional(Schema.Number),
+  /**
+   * Run ids a composing workflow excludes from its own active-run check. A
+   * parent lifecycle (issue-delivery) is not in-flight implementation work, so
+   * without this the composing run blocks its own triage child.
+   */
+  ignoreRuns: Schema.optional(Schema.Array(Schema.String)),
 });
 
 // ---------------------------------------------------------------------------
@@ -834,10 +840,12 @@ export const issueTriageWorkflow = workflow(
       },
       Effect.gen(function* () {
         const rows = yield* runs({ subject: issue.url });
+        const ignored = new Set(payload.ignoreRuns ?? []);
         return rows
           .filter(
             (candidate: any) =>
               candidate.id !== run.id &&
+              !ignored.has(candidate.id) &&
               ["running", "waiting", "paused"].includes(candidate.status) &&
               !["issue-assess", "issue-decompose", "issue-triage"].includes(candidate.workflow),
           )

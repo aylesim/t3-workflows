@@ -1019,6 +1019,9 @@ export const issueDeliveryWorkflow = workflow(
           assessment: payload.assessment,
           budgets: { maxMinutes: 30 },
           agent: { runtimeMode },
+          // This lifecycle run is not in-flight implementation work; without
+          // this the child triage would block on its own parent.
+          ignoreRuns: [run.id],
         },
         { key },
       );
@@ -1264,6 +1267,7 @@ export const issueDeliveryWorkflow = workflow(
           budgets: { maxMinutes: implementationMinutes },
           lock: {},
           agent: { runtimeMode, timeout: payload.agent?.timeout },
+          ignoreRuns: [run.id],
           pullRequest:
             triageAction === "partially-delivered" && residual
               ? {

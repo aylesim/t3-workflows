@@ -1198,7 +1198,7 @@ test("interrupted execution resumes at the recorded stage instead of starting ov
 // ---------------------------------------------------------------------------
 
 const DEFINITION = fileURLToPath(new URL("../workflows/issue-delivery/definition.ts", import.meta.url));
-const ENTRY = fileURLToPath(new URL("../workflows/issue-delivery.ts", import.meta.url));
+const ENTRY = fileURLToPath(new URL("../workflows/zz-issue-delivery.ts", import.meta.url));
 const CORE = fileURLToPath(new URL("../workflows/issue-delivery/core.ts", import.meta.url));
 
 async function source(path: string) {
