@@ -61,7 +61,9 @@ const CiObservation = Schema.Struct({
   state: Schema.Literals(["passing", "failing", "pending", "none", "unknown"]),
   head: Schema.String,
   evidence: Schema.Literals(["complete", "partial", "missing"]),
-  checks: Schema.Array(Schema.Unknown),
+  // Optional: a caller that only holds a CI summary may supply one. The review
+  // records the observation it was given and never invents per-check evidence.
+  checks: Schema.optional(Schema.Array(Schema.Unknown)),
   observedAt: Schema.optional(Schema.String),
   authority: Schema.optional(Schema.Unknown),
   requirements: Schema.optional(Schema.Unknown),

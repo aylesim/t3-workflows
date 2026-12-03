@@ -11,6 +11,7 @@ import { test } from "node:test";
 
 const DEFINITION = fileURLToPath(new URL("../workflows/issue-delivery/definition.ts", import.meta.url));
 const CORE = fileURLToPath(new URL("../workflows/issue-delivery/core.ts", import.meta.url));
+const REVIEW = fileURLToPath(new URL("../workflows/pr-review/definition.ts", import.meta.url));
 
 function withoutComments(text: string): string {
   return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
@@ -64,4 +65,18 @@ test("the merge child receives the approved head as its expected head", async ()
   const core = withoutComments(await readFile(CORE, "utf8"));
   assert.match(core, /recordApproval\b/, "core must revalidate the persisted record");
   assert.match(core, /mergeGate\b/, "core must evaluate the merge gate");
+});
+
+test("the review child accepts the CI summary the lifecycle can supply", async () => {
+  // The lifecycle holds a summarised observation (state, head, evidence). A
+  // stricter child schema paused a real composed run with
+  // `Missing key at ["ciObservation"]["checks"]`.
+  const review = withoutComments(await readFile(REVIEW, "utf8"));
+  const observation = review.match(/const CiObservation = Schema\.Struct\(\{([\s\S]*?)\n\}\);/);
+  assert.ok(observation, "pr-review must declare its CI observation schema");
+  assert.match(
+    observation[1],
+    /checks:\s*Schema\.optional\(/,
+    "a caller-supplied CI observation may carry only a summary",
+  );
 });
