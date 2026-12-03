@@ -23,17 +23,26 @@ audited by someone with access; they are not offered as publicly reproducible pr
 node --test --experimental-strip-types tests/*.test.ts
 ```
 
-239 tests, 0 failures.
+499 tests, 0 failures.
 
 | File | Tests | Covers |
 | --- | ---: | --- |
 | `tests/models.test.ts` | 23 | profile resolution and precedence, missing and malformed configuration, fallback ordering, availability classification, bounded identical retries, mutating-session reconciliation, and a static check that every agent-driven definition resolves through the journaled `models` step |
 | `tests/issue-assess.test.ts` | 14 | version 1 routing and staleness |
 | `tests/issue-assess.v7.test.ts` | 35 | versions 7–9 routing, extraction, readiness rules, completion evidence, dimensions |
+| `tests/issue-assess.evidence-only.test.ts` | 8 | v10 evidence-only assessment, circular routing, exclusion labels, no readiness from missing evidence |
 | `tests/issue-decompose.test.ts` | 34 | semantic coverage, verbatim preservation, compound/negative/security/privacy/evidence obligations, dependency cycles, stale assessments, duplicate prevention, publication replay, intent recovery |
 | `tests/issue-implement.test.ts` | 101 | eligibility, pre-gate, assessment freshness, native blockers, ownership, plan validation and revision safety, architectural signals, escalation budgets, every RED verdict, test-only diffing, progress and stagnation, removed and skipped tests, exact-commit CI reuse, the PR phase marker, commit and recovery boundaries |
 | `tests/pr-delivery.test.ts` | 21 | provider-neutral CI authority, merge-gate failures, attempt diffs, partial test resolution, lock ownership, cleanup, commit and push recovery |
 | `tests/pr-delivery.ci.test.ts` | 11 | observation normalisation and provider boundaries |
+| `tests/pr-review.test.ts` | 44 | context, findings, verdicts, exact-head binding, persistence, discovery |
+| `tests/issue-triage.test.ts` | 76 | gate, evidence, assessment mapping, publication safety, residual obligations, duplicate prevention |
+| `tests/issue-delivery.test.ts` | 50 | composition, reuse, stale evidence, correction, exact-head approval, recovery |
+| `tests/review-contract.test.ts` | 24 | outcome derivation, snapshot validity, approval records, keys |
+| `tests/triage-contract.test.ts` | 17 | deterministic routing, circular routing, publication authorization, freshness |
+| `tests/delivery-contract.test.ts` | 22 | modes, reuse, child terminals, correction, merge gate, recovery |
+| `tests/review-correction.test.ts` | 6 | review findings as correction input, green-CI correction, bounded progress |
+| `tests/registration.test.ts` | 7 | definition shape, no double registration, entry load order, pinned children |
 
 This repository has no remote CI.
 
@@ -42,12 +51,103 @@ This repository has no remote CI.
 | Workflow | Evidence | Result |
 | --- | --- | --- |
 | `codebase-analysis` | one complete run | `primary` exploration, `strong` verification, deterministic report, schema-valid result |
+| `issue-triage` | native preview and publish runs on a disposable fixture | circular routing resolved; authorized publish applied the ready label |
 | `issue-assess` | read-only runs on public and private repositories | routing outcomes, two full assessments, one corrected-readiness run |
-| `issue-decompose` | three read-only previews | two rejections, one accepted plan; nothing published |
-| `issue-implement` | two end-to-end campaigns on a disposable repository | one invalid `ready` caused by a defect, one corrected-build `ready` with a real RED then GREEN cycle |
-| `pr-prepare` / `pr-merge` | blocked-path probes | readiness and delivery isolation verified; no live successful merge through the current `pr-merge` |
+| `issue-decompose` | three read-only previews + one native preview after the entry refactor | two rejections, one accepted plan; nothing published |
+| `issue-implement` | two end-to-end campaigns on a disposable repository + one native child run inside `issue-delivery` | one invalid `ready` caused by a defect, one corrected-build `ready`; the composed child produced a real draft PR |
+| `pr-review` | native review of a green-CI pull request | `changes-required` with two evidence-backed blocking findings |
+| `pr-prepare` / `pr-merge` | native `ready` run, review-driven correction, and a stale-head merge refusal | correction moved the head before any CI observation; `pr-merge` refused a superseded `expectedHead` |
 | `pr-delivery` | child invocation | `pr-prepare` ran as a child and returned its blockers |
+| `issue-delivery` | native composition runs | triage → assess → implement child chain executed; parent run no longer blocks its own children |
 | model policy | three live probes | resolution, payload override, availability fallback, identical-fallback stop |
+
+### `pr-review`, `issue-triage`, `issue-delivery`
+
+Three workflows were added together. They are defined in
+`workflows/pr-review/`, `workflows/issue-triage/` and `workflows/issue-delivery/`,
+with entries `workflows/pr-review.ts`, `workflows/issue-triage.ts` and
+`workflows/zz-issue-delivery.ts`.
+
+Runtime evidence on 2026-12-02/03 used an isolated T3 server (`--base-dir` under
+`/tmp`) pointed at a disposable GitHub repository (`aylesim/t3-lifecycle-probe`,
+seeded with a tiny pure-helper library, GitHub Actions running `node --test`) and
+a pre-existing disposable pull request (`aylesim/issue-implement-probe#10`).
+The user's desktop server, its state and ContextNetwork were not touched.
+
+**All 15 definitions registered** on the isolated server, including
+`issue-assess@10` and `issue-delivery@1`.
+
+`pr-review` on PR #10 at head `3f2ee801bc`, whose CI was green:
+
+- outcome `changes-required`, `approved: false`, `completed: true`;
+- two blocking findings with concrete evidence: `F1` (architecture) identified a
+  host-timezone-dependent parse in `src/permalink.js`, `F2` (requirements) showed
+  that `new Date(Symbol())` and `new Date(10n)` throw a native `TypeError` before
+  the exact-message guard, contradicting criterion C2;
+- one non-blocking finding about a test that could pass for the wrong reason;
+- a persisted `ReviewRecord` at
+  `pr-review/v1/aylesim/issue-implement-probe#10/reviews/3f2ee801bc…` plus a
+  `latest` index, read back from the store.
+
+This is the behaviour the workflow exists for: green CI, real defects.
+
+Review-driven correction, the highest-risk path:
+
+- run `fdda24e1937e31bb662af89a0d09dc1f` invoked `pr-prepare` with the review
+  findings and reviewed head;
+- the correction session ran **before the first CI observation**
+  (`owner-review-correction` → `review-correct` → `review-correct-diff` →
+  `review-correct-push`), pushed `c6e8c1635c`, then observed CI on the new head;
+- result `ready` at `c6e8c1635c`, `corrections: 1`, CI passing;
+- the actual change validates the finding: it whitelists supported date input
+  types before constructing `Date` and adds a `Symbol`/`BigInt` regression test.
+
+During this, one real defect in the extension surfaced: the persisted attempt
+record required a non-null CI observation, so a review-driven correction paused
+the run. `before` is now nullable, and `tests/review-correction.test.ts` guards it.
+
+Exact-head rejection:
+
+- `pr-merge` with `expectedHead: 3f2ee801bc` against a PR now at `c6e8c1635c`
+  returned `blocked` with `["head-changed"]`, and the PR stayed open.
+
+`issue-triage` on unclassified fixture issue #1:
+
+- the first preview run returned `inconclusive`, exposing genuine circular
+  routing: `issue-assess` v9 answered `needs-triage` before reading evidence
+  because no routing label existed;
+- `issue-assess` v10 (evidence-only) was added; versions 7–9 keep their bodies;
+- the second preview returned `implement` with requirements `sufficient`,
+  delivery `none`, and cited evidence (absent module, no tests, clean base);
+- the publish run applied `ready-for-agent` as an authorized, evidence-backed
+  routing change; the label exists on the issue and no other mutation occurred.
+
+`issue-delivery` on fixture issue #2:
+
+- the first composition revealed that a child counted the composing run as
+  in-flight work and blocked on its own parent;
+- `ignoreRuns` is now accepted by `issue-triage` and `issue-implement` (the
+  pattern `issue-assess` already had) and propagated through the child chain;
+- the next run executed `triage → assess → implement` natively; `issue-implement`
+  produced a real draft PR (#5) with validated planning, a pushed RED commit and
+  **one completed RED/GREEN cycle on remote CI (`anchor-type-guard`, CI green)**;
+- the run was still in flight when this page was written. The composition,
+  child invocation, evidence passing and ownership hand-off are demonstrated;
+  the full review → correct → prepare → merge tail of one delivery run is not.
+
+**Not exercised live:** a complete `issue-delivery` run reaching `delivered` or
+`reviewed`; the correction loop inside `issue-delivery` itself (the same
+`pr-prepare` mechanism was validated directly, above); triage residual sub-issue
+creation; `issue-deliver` merge mode; post-merge integrated verification of a
+composed delivery.
+
+### Verification of the file-order constraint
+
+T3 evaluates definition files in name order and refuses a `(name, version)` that
+two entries register. Verified by the loader's own error on the composed tree
+(`pr-review@1 is defined twice, in issue-delivery.ts and pr-review.ts.`) and by
+the clean registration after the composer entry was renamed to sort last.
+`tests/registration.test.ts` encodes the rule.
 
 ### Model policy
 

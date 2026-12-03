@@ -43,6 +43,25 @@ file** from another definition registers it twice and fails to load. Therefore:
 Each new definition must export its definition object under a stable name:
 `prReviewWorkflow`, `issueTriageWorkflow`, `issueDeliveryWorkflow`.
 
+### File-name order is part of the contract
+
+Verified by running the composed lifecycle (`docs/t3-workflow-api.md`):
+
+- T3 executes every top-level `workflows/*.ts` **in file-name order** and refuses
+  a `(name, version)` registered by two of them.
+- Node caches a module by address, so a definition module imported by several
+  entries is executed once — by whichever entry loads first — and every later
+  entry receives the cached module.
+- A definition module is therefore executed a *second* time when a composer whose
+  entry sorts **before** the child's entry imports it: the composer executes it,
+  then the child's own entry executes it again.
+- `workflows/zz-issue-delivery.ts` exists because of this. It sorts after every
+  child this workflow composes, so all children are already cached. The file name
+  is not the workflow name.
+- `tests/registration.test.ts` enforces the rule for every shared definition
+  module. Adding a composer whose entry name sorts before a child breaks it, and
+  that test fails before a native run is needed.
+
 ## Model roles
 
 Registered in `workflows/models/config.ts`; resolved once per run inside a

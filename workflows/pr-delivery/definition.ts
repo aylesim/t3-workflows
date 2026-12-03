@@ -292,7 +292,12 @@ const AttemptSchema = Schema.Struct({
   changedFiles: Schema.Array(Schema.String),
   attemptFingerprint: Schema.NullOr(Schema.String),
   attemptPatch: Schema.String,
-  before: ObservationSchema,
+  /**
+   * The CI observation this correction answered. Null when the correction came
+   * from an independent review instead of a failing pipeline: that path runs
+   * before CI is observed, so there is no "before" observation to record.
+   */
+  before: Schema.NullOr(ObservationSchema),
   after: Schema.NullOr(ObservationSchema),
   classification: Schema.NullOr(Schema.String),
   meaningfulChanges: Schema.Boolean,

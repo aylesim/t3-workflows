@@ -932,7 +932,10 @@ export const issueTriageWorkflow = workflow(
             requirements: payload.requirements,
             maxLinkedIssues: payload.maxLinkedIssues,
             maxComments: payload.maxComments,
-            ignoreRuns: [run.id],
+            // Exclude both this triage run and any composing parent the caller
+            // already named: a lifecycle waiting on this child is not in-flight
+            // implementation work, and assessment must not block on it either.
+            ignoreRuns: [run.id, ...(payload.ignoreRuns ?? [])],
             exploration: { timeoutMinutes },
             agent: { runtimeMode, timeout: `${timeoutMinutes} minutes` },
           },

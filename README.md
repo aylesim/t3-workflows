@@ -7,7 +7,7 @@ Executable engineering procedures for [T3 Code](https://t3.codes), written in Ty
 Each workflow encodes one procedure as a program on T3's workflow engine. Code decides the order, the
 checks and the stopping conditions. Language models answer the questions that need judgment.
 
-[![Workflows](https://img.shields.io/badge/workflows-7-52525b?style=flat-square)](#workflows)
+[![Workflows](https://img.shields.io/badge/workflows-10-52525b?style=flat-square)](#workflows)
 [![TypeScript](https://img.shields.io/badge/TypeScript-erasable-3178c6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![T3 Code](https://img.shields.io/badge/T3%20Code-native%20workflows-7c3aed?style=flat-square)](https://t3.codes)
 
@@ -33,42 +33,53 @@ Four mechanisms implement that:
 
 ## The system at a glance
 
-Seven workflow names cover the path between a GitHub issue and a merged pull request. You can start any
-of them on its own. None requires the others to have run first.
+Ten workflow names cover the path between a GitHub issue and a merged pull request. You can start any
+of them on its own. None requires the others to have run first, and `issue-delivery` composes them
+end to end when you want one command for one issue.
 
 ```mermaid
 %%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
 flowchart TB
-  issue([GitHub issue]) --> assess[issue-assess]
+  issue([GitHub issue]) --> triage[issue-triage]
+  triage -->|"unclassified, needs evidence"| assess[issue-assess]
+  triage -->|"already routed"| implement
   assess -->|"needs decomposition"| decompose[issue-decompose]
   decompose -->|"native sub-issues"| backlog["Backlog"]
   backlog -.->|"scheduled later"| implement
   assess -->|"ready"| implement[issue-implement]
   assess -->|"blocked, needs info,<br/>needs a person"| hold([Wait for a person])
   implement --> ready(["Review-ready pull request<br/>never merged"])
-  ready --> review["Independent review<br/>manual today"]
-  review --> delivery[pr-delivery]
+  ready --> review[pr-review]
+  review -->|"blocking findings"| prepare[pr-prepare<br/>+ review findings]
+  prepare --> review
+  review -->|"approved"| delivery[pr-delivery]
   delivery --> merged(["Merged"])
   merged --> verified(["Integrity verified<br/>on the merged commit"])
   merged --> unverified(["Merged, verification<br/>incomplete"])
-  triage[issue-triage]:::planned -.->|"planned"| assess
-  prreview[pr-review]:::planned -.->|"planned"| delivery
+  compose[issue-delivery]:::compose -.->|"invokes each stage"| triage
+  compose -.-> assess
+  compose -.-> implement
+  compose -.-> review
+  compose -.-> delivery
   classDef step fill:#F4F4F5,stroke:#52525B,color:#18181B,stroke-width:1.5px
   classDef data fill:#EFF6FF,stroke:#2563EB,color:#0C2D6B,stroke-width:1.5px
   classDef wait fill:#FFFBEB,stroke:#B45309,color:#451A03,stroke-width:1.5px
   classDef ok fill:#F0FDF4,stroke:#15803D,color:#052E16,stroke-width:1.5px
-  classDef planned fill:#FAFAFA,stroke:#A1A1AA,color:#52525B,stroke-width:1.5px,stroke-dasharray:4 3
-  class issue,assess,decompose,implement,delivery step
+  classDef compose fill:#F3F0FF,stroke:#7C3AED,color:#3B0764,stroke-width:1.5px
+  class issue,triage,assess,decompose,implement,review,prepare,delivery step
   class backlog data
-  class hold,review,unverified wait
+  class hold,unverified wait
   class ready,merged,verified ok
+  class compose compose
 ```
 
-Solid nodes exist in this repository. The two dashed nodes do not.
-
-- `issue-implement` stops at a review-ready pull request. A person reviews it today.
+- `issue-implement` stops at a review-ready pull request. `pr-review` judges it without changing it.
+- `pr-review` can reject a pull request whose CI is already green; `pr-prepare` corrects from those
+  findings, and the new head needs a new review.
 - `issue-decompose` creates sub-issues and stops. It does not schedule or implement them.
 - `pr-merge` performs the merge. `pr-delivery` calls it after `pr-prepare` reports ready.
+- `issue-delivery` runs the whole lifecycle for one issue. Review-only by default; a merge needs an
+  explicit authorization in the payload.
 - `codebase-analysis` is a read-only investigation outside this path.
 
 ## Workflows
@@ -76,14 +87,17 @@ Solid nodes exist in this repository. The two dashed nodes do not.
 | Workflow | What it does | Models | Writes | Runtime evidence |
 | --- | --- | --- | --- | --- |
 | [`codebase-analysis`](workflows/codebase-analysis.ts) | Read-only investigation. One model collects evidence, a stronger one verifies it, code assembles the report. | `primary`, then `strong` | Nothing | Complete two-model run |
+| [`issue-triage`](workflows/issue-triage.ts) | Routes backlog work: implementation, assessment, decomposition, missing information, a human, a duplicate or an already-delivered issue. Preview by default. | `primary`, `strong` on a consequential escalation | Nothing in preview; labels and native relationships when published | Native read-only run |
 | [`issue-assess`](workflows/issue-assess-v9.ts) | Read-only readiness assessment over six dimensions, with evidence for each acceptance criterion. | `primary`, `strong` on escalation | Nothing | Live read-only runs |
 | [`issue-decompose`](workflows/issue-decompose.ts) | Turns an oversized issue into native sub-issues with blocked-by edges. | `primary`, `strong` advisory | GitHub issues | Preview runs only |
 | [`issue-implement`](workflows/issue-implement.ts) | Implements one assessed issue with test-driven development on remote CI, and leaves a review-ready pull request. Never merges. | `primary`, `strong` on escalation | Branch, worktree, draft pull request | Full end-to-end runs |
-| [`pr-prepare`](workflows/pr-delivery.ts) | Brings an existing pull request to a verified, merge-ready state. Never merges. | `primary`, `strong` on stagnation | Branch, worktree | Decision logic only |
+| [`pr-review`](workflows/pr-review.ts) | Independent, evidence-driven review of an existing pull request. Read-only. Approves nothing on green CI alone. | `strong` | Nothing | Native review of a green PR with blocking findings |
+| [`pr-prepare`](workflows/pr-delivery.ts) | Brings an existing pull request to a verified, merge-ready state, including from review findings. Never merges. | `primary`, `strong` on stagnation | Branch, worktree | `ready` on a real PR |
 | [`pr-merge`](workflows/pr-delivery.ts) | Merges a ready pull request with an expected commit hash, then verifies the merged commit. | None | GitHub, worktree | Blocked-path probes |
 | [`pr-delivery`](workflows/pr-delivery.ts) | Calls `pr-prepare`, then `pr-merge` when preparation is ready. | Inherited | Through its children | Blocked-path probes |
+| [`issue-delivery`](workflows/zz-issue-delivery.ts) | The whole lifecycle of one issue, composed from the workflows above. Review-only unless a merge is explicitly authorized. | Inherited | Through its children | Native composition runs |
 
-All seven take the target project as payload. Repository, issue and pull request come from the input.
+All ten take the target project as payload. Repository, issue and pull request come from the input.
 Model profiles come from one configuration file outside the repository.
 
 Each workflow's input and output:
@@ -91,16 +105,23 @@ Each workflow's input and output:
 | Workflow | Input | Output |
 | --- | --- | --- |
 | `codebase-analysis` | project, question | findings, assessment, model attempts |
+| `issue-triage` | project, repository, issue, optional mode | action, requirements state, delivery state, residual, proposed or applied changes, freshness |
 | `issue-assess` | project, repository, issue | outcome, six dimensions, completion evidence, staleness keys |
 | `issue-decompose` | parent issue, optional fresh assessment | sub-issues and edges, classified as actionable, blocked, needs-info or human-only |
 | `issue-implement` | assessed issue | review-ready pull request, RED and GREEN evidence per group, requirement coverage |
-| `pr-prepare` | pull request, verification policy | `ready` at an exact head, or blockers with CI evidence |
+| `pr-review` | pull request, expected head, requirements, CI evidence | outcome, severity-classified findings, per-requirement verdicts, exact snapshot |
+| `pr-prepare` | pull request, verification policy, optional review findings | `ready` at an exact head, or blockers with CI evidence |
 | `pr-merge` | pull request, expected head, policy | merged, classified as validated, CI failed or unverified |
 | `pr-delivery` | pull request, policy | the preparation result and the delivery result |
+| `issue-delivery` | issue, optional fresh assessment, merge authorization | the whole lifecycle: triage, assessment, PR, review, corrections, merge and integrated verification |
 
 > Starting `pr-merge` or `pr-delivery` authorizes the merge. Neither takes a separate flag, and
 > `pr-delivery` has no prepare-only mode. Run `pr-prepare` when you want a readiness verdict without
 > merging.
+
+> `issue-delivery` is review-only unless its payload says
+> `"merge": {"authorize": true, "mode": "authorized"}`. A `ready-for-agent` label is never merge
+> authorization.
 
 ## Quick start
 
@@ -486,6 +507,149 @@ t3 workflow start issue-implement \
 
 Full contract: [`docs/issue-implement.md`](docs/issue-implement.md).
 
+### issue-triage
+
+Turns an insufficiently classified issue into a routed decision. It reads evidence, it does not
+invent requirements.
+
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
+flowchart TB
+  s([Issue]) --> gate{"deterministic gate<br/>labels, state, blockers,<br/>children, active work"}
+  gate -->|"excluded, blocked,<br/>human, needs info"| stop([Typed route])
+  gate -->|assess| as["issue-assess v10<br/>evidence-only"]
+  as --> route{"combine"}
+  ev["triage session<br/>primary, read-only"] --> route
+  route -->|"ready evidence"| impl([implement])
+  route -->|"oversized, residual,<br/>duplicate, delivered"| other([Typed route])
+  route -->|"publication authorized"| mut["labels, residual sub-issue<br/>and blocked-by edges"]
+  mut --> pub([published])
+```
+
+A `ready-for-agent` label is routing information, never authorization. The issue this workflow
+exists to solve is circular routing: an unlabelled issue used to bounce back as `needs-triage`
+before any evidence was read, so triage could never decide anything. `issue-assess` version 10 reads
+the evidence without treating a missing label as an input; triage still needs the assessment's own
+`ready` outcome before it may route to implementation.
+
+Preview is the default and changes nothing. Publication needs both `mode: "publish"` and
+`publication.authorize: true`, takes the shared issue lease, and applies only validated changes.
+
+```sh
+# preview
+t3 workflow start issue-triage \
+  --input '{"project":"/absolute/path/to/project","repository":"owner/repo","issue":42}' \
+  --key "issue-triage/owner-repo-42"
+
+# publish, including a residual sub-issue when a real obligation remains
+t3 workflow start issue-triage \
+  --input '{"project":"/absolute/path/to/project","repository":"owner/repo","issue":42,
+            "mode":"publish","publication":{"authorize":true,"createResidualIssue":true}}' \
+  --key "issue-triage/owner-repo-42-publish"
+```
+
+Full contract: [`docs/issue-triage.md`](docs/issue-triage.md).
+
+### pr-review
+
+An independent review of an existing pull request. It is read-only, and green CI is evidence it
+weighs rather than an answer it may give.
+
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
+flowchart TB
+  s([PR + requirements]) --> snap["exact head, base,<br/>CI for that head"]
+  snap --> co["detached checkout at the head"]
+  co --> ev["diff, issues, criteria,<br/>instructions, ADRs"]
+  ev --> rev["one fresh review session<br/>strong, plan mode, read-only"]
+  rev --> dec{"decide in TypeScript"}
+  dec -->|"blocking finding"| cr([changes-required])
+  dec -->|"all verified"| ap([approved])
+  dec -->|"unverified, unsupported"| inc([inconclusive])
+  dec -->|"head moved"| bl([blocked])
+  cr --> persist["persist exact snapshot"]
+  ap --> persist
+  inc --> persist
+  bl --> persist
+```
+
+A finding carries a stable id, a severity, the requirement it threatens, a file and line, concrete
+evidence, the defect and an actionable correction. Style preferences, hypothetical problems without
+evidence and unrelated improvements are explicitly out of scope.
+
+Every result binds to repository, pull request, reviewed head, base and issue revision. A changed
+head is never reusable; a changed base or issue revision needs a new review. The record is stored
+under its head, so a correction cannot inherit an approval for an older commit.
+
+```sh
+t3 workflow start pr-review \
+  --input '{"project":"/absolute/path/to/project","repository":"owner/repo","pullRequest":41,
+            "issues":[42],
+            "verification":{"require":["test"],"branchProtection":"none","reviewsRequired":false}}' \
+  --key "pr-review/owner-repo-41"
+```
+
+Full contract: [`docs/pr-review.md`](docs/pr-review.md).
+
+### issue-delivery
+
+The complete lifecycle of one issue, composed from the workflows above. It duplicates no
+assessment, implementation, review or merge logic, takes no lease of its own and starts no model of
+its own.
+
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif","fontSize":"12px","lineColor":"#71717A","edgeLabelBackground":"#FFFFFF","primaryTextColor":"#18181B"},"flowchart":{"nodeSpacing":26,"rankSpacing":26,"curve":"basis"}}}%%
+flowchart TB
+  s([Issue]) --> t["triage<br/>when needed"]
+  t --> a["assess<br/>reuse fresh, else invoke"]
+  a --> d{"decompose?<br/>publication authorized"}
+  d -->|yes| dec([Validated slices<br/>returned, not implemented])
+  d -->|no| impl["issue-implement"]
+  impl --> rv["pr-review<br/>fresh, independent"]
+  rv --> q{"blocking findings?"}
+  q -->|yes| corr["pr-prepare<br/>with the findings"]
+  corr --> rv
+  q -->|no| prep["pr-prepare<br/>may move the head"]
+  prep --> appr{"approval for the<br/>prepared head?"}
+  appr -->|no| rv
+  appr -->|yes| merge{"merge authorized?"}
+  merge -->|no| revonly([reviewed, not merged])
+  merge -->|yes| m["pr-merge<br/>expected head"]
+  m --> v["integrated verification"]
+  v --> out([delivered])
+```
+
+Two modes, deliberately distinct:
+
+| Mode | Payload | Result |
+| --- | --- | --- |
+| Review-only (default) | no `merge`, or `authorize: false` | Independently reviewed, CI-verified PR, not merged |
+| Authorized | `"merge": {"authorize": true, "mode": "authorized"}` | The full lifecycle, including the merge |
+
+`pr-prepare` may move the head, so an approval obtained before it is never reused after it. The
+review record is revalidated for the prepared head immediately before `pr-merge`, and that head is
+passed as `expectedHead`. A stale approval cannot authorize a merge.
+
+Corrections are bounded and must show progress. An unresolved blocking finding prevents delivery.
+A human decision returns a structured blocked result; no session waits for an answer.
+
+```sh
+# review-only, one command for one issue
+t3 workflow start issue-delivery \
+  --input '{"project":"/absolute/path/to/project","repository":"owner/repo","issue":42,
+            "verification":{"require":["test"],"branchProtection":"none","reviewsRequired":false}}' \
+  --key "issue-delivery/owner-repo-42-review"
+
+# authorized delivery, including the merge
+t3 workflow start issue-delivery \
+  --input '{"project":"/absolute/path/to/project","repository":"owner/repo","issue":42,
+            "merge":{"authorize":true,"mode":"authorized"},
+            "verification":{"require":["test"],"branchProtection":"none","reviewsRequired":false}}' \
+  --key "issue-delivery/owner-repo-42-merge"
+```
+
+Full contract: [`docs/issue-delivery.md`](docs/issue-delivery.md).
+
 ### pr-prepare
 
 Brings an existing pull request to a verified, merge-ready state. It observes CI, corrects real
@@ -666,11 +830,16 @@ workflows/                 T3 definitions (only top-level .ts files are loaded)
   issue-decompose/         coverage, publication and recovery logic
   issue-implement/         body, plan validation, ownership, worktree operations
   pr-delivery/             decision logic, CI adapters, git integration
+  pr-review/               review body and deterministic review decisions
+  issue-triage/            triage gate, evidence, publication
+  issue-delivery/          lifecycle composition and its stage decisions
+  shared/                  review, triage and delivery contracts; pinned children
   codebase-analysis.ts     two-model read-only investigation
-  issue-assess*.ts         entry points: v1, v2, v7 and v8 compatibility, v9 current
+  issue-assess*.ts         entry points: v1, v2, v7 and v8 compatibility, v9, v10 evidence-only
   issue-decompose.ts       v2
   issue-implement.ts       v1, re-exported from its folder
   pr-delivery.ts           pr-prepare v1, pr-merge v1, pr-delivery v4
+  zz-issue-delivery.ts     issue-delivery v1, named to load after its children
 tests/                     Node test files for the deterministic decisions
 archive/                   retired definitions and history T3 must not load
 docs/                      contracts per workflow, API notes, model template, validation evidence
@@ -696,6 +865,18 @@ Discovery and replacement behave differently, and the difference matters while d
 The version-specific evidence is in [`docs/t3-workflow-api.md`](docs/t3-workflow-api.md). Bumping the
 version is the reliable way to change a body that has unfinished runs. Never remove a version with a
 live run.
+
+### File-name order matters for composed workflows
+
+T3 evaluates the top-level definition files **in file-name order** and refuses a `(name, version)`
+registered by two of them. Node caches an imported module, so a definition module shared by several
+entry files is executed once — by whichever entry loads first.
+
+That means a workflow that imports another workflow's definition module must load **after** that
+workflow's own entry; otherwise the child's entry executes the module a second time and the loader
+rejects the duplicate. This is why the `issue-delivery` entry is `workflows/zz-issue-delivery.ts`
+rather than `issue-delivery.ts`: the file name is not the workflow name. `tests/registration.test.ts`
+enforces the rule, so a new composer that breaks it fails locally instead of failing to load.
 
 ## Model policy
 
@@ -767,6 +948,9 @@ progress. Each workflow sets its own points and budgets.
 | `issue-decompose` | `decomposition` and `assessment` use primary, `stronger` uses strong |
 | `issue-implement` | `planning`, `tests`, `implementation` and `verification` use primary, `diagnosis` uses strong |
 | `pr-prepare` | `correction` uses primary, `diagnosis` uses strong |
+| `pr-review` | `review` uses strong: independent challenge is the job |
+| `issue-triage` | `triage` uses primary, `stronger` uses strong only for a triggered escalation |
+| `issue-delivery` | None. Every model turn belongs to a child workflow. |
 
 ## Verification and safety
 
