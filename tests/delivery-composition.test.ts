@@ -1,0 +1,67 @@
+// Composition invariants for `issue-delivery`.
+//
+// These encode what a native run taught us: preparation must not claim issue
+// completion (only an authorized merge may), the lifecycle holds no lease of its
+// own, and it never polls.
+
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+
+const DEFINITION = fileURLToPath(new URL("../workflows/issue-delivery/definition.ts", import.meta.url));
+const CORE = fileURLToPath(new URL("../workflows/issue-delivery/core.ts", import.meta.url));
+
+function withoutComments(text: string): string {
+  return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+}
+
+test("pr-prepare is never asked to close the issue", async () => {
+  const source = withoutComments(await readFile(DEFINITION, "utf8"));
+  const prepareCalls = [...source.matchAll(/prepareWorkflow,\s*\{([\s\S]*?)\n\s*\},\s*\{ key/g)];
+  assert.ok(prepareCalls.length >= 2, `expected the correction and preparation calls, found ${prepareCalls.length}`);
+  for (const call of prepareCalls) {
+    assert.match(
+      call[1],
+      /issues: \[\{ url: issueUrl, completes: false \}\]/,
+      "preparation must not require a closing reference it is not allowed to add",
+    );
+  }
+});
+
+test("only the authorized merge declares completion", async () => {
+  const source = withoutComments(await readFile(DEFINITION, "utf8"));
+  const mergeIndex = source.indexOf('"merge",\n      mergeWorkflow,');
+  assert.ok(mergeIndex > 0, "the lifecycle must invoke the merge child");
+  const mergeCall = source.slice(mergeIndex, mergeIndex + 1200);
+  assert.match(mergeCall, /issues: \[\{ url: issueUrl, completes: true \}\]/);
+});
+
+test("the lifecycle acquires no lease of its own", async () => {
+  const source = withoutComments(await readFile(DEFINITION, "utf8"));
+  // Children own their leases. An outer lease would deadlock them, so the
+  // lifecycle must neither build a lease key nor write a lease record. Passing
+  // `leaseMinutes` to a child is the child's own decision and is allowed.
+  assert.doesNotMatch(source, /issueLeaseKey|prLockKey|leaseUntil|heartbeatAt/);
+  assert.doesNotMatch(source, /store\.entry\([^)]*lease/);
+});
+
+test("the lifecycle never polls", async () => {
+  const source = withoutComments(await readFile(DEFINITION, "utf8"));
+  // Durable waits belong to the children.
+  assert.doesNotMatch(source, /\bsleep\s*\(/, "issue-delivery must not sleep");
+  assert.doesNotMatch(source, /while\s*\(\s*true\s*\)/, "issue-delivery must not loop on its own");
+});
+
+test("the merge child receives the approved head as its expected head", async () => {
+  const source = withoutComments(await readFile(DEFINITION, "utf8"));
+  const mergeIndex = source.indexOf('"merge",\n      mergeWorkflow,');
+  const mergeCall = source.slice(mergeIndex, mergeIndex + 1200);
+  assert.match(mergeCall, /expectedHead:\s*revalidated\.head/, "the merge boundary must pin the commit");
+  // The exact-head approval comes from the shared contract through core.ts,
+  // which is the only place allowed to combine record revalidation with the gate.
+  assert.match(source, /approvalFromRecord\(/, "the merge boundary must revalidate the review record");
+  const core = withoutComments(await readFile(CORE, "utf8"));
+  assert.match(core, /recordApproval\b/, "core must revalidate the persisted record");
+  assert.match(core, /mergeGate\b/, "core must evaluate the merge gate");
+});

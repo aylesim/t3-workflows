@@ -1511,7 +1511,10 @@ export const issueDeliveryWorkflow = workflow(
           pullRequest: deliveryPr.number,
           objective,
           acceptanceCriteria,
-          issues: [{ url: issueUrl, completes: true }],
+          // Preparation may not add a closing reference: only an authorized merge
+          // may claim completion. Declaring `completes: true` here made a green,
+          // approved PR block on `closing-reference-missing` forever.
+          issues: [{ url: issueUrl, completes: false }],
           worktree: payload.worktree,
           verification: payload.verification,
           budgets: {
@@ -1668,7 +1671,10 @@ export const issueDeliveryWorkflow = workflow(
           pullRequest: deliveryPr.number,
           objective,
           acceptanceCriteria,
-          issues: [{ url: issueUrl, completes: true }],
+          // Preparation may not add a closing reference: only an authorized merge
+          // may claim completion. Declaring `completes: true` here made a green,
+          // approved PR block on `closing-reference-missing` forever.
+          issues: [{ url: issueUrl, completes: false }],
           worktree: payload.worktree,
           verification: payload.verification,
           budgets: {
