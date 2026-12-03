@@ -138,16 +138,27 @@ Exact-head rejection:
   against that PR — the full chain triage → assess → implement → review ran as
   child workflows, with evidence passed between them.
 
-The delivery run was still in its review stage when this page was written. The
-composition, child invocation, evidence passing and ownership hand-off are
-demonstrated end to end up to review; the review → correct → prepare → merge tail
-of one **composed** run is not.
+A resumed composition then ran the rest of the tail natively:
 
-**Not exercised live:** a complete `issue-delivery` run reaching `delivered` or
-`reviewed`; the correction loop inside `issue-delivery` itself (the same
-`pr-prepare` mechanism was validated directly, above); triage residual sub-issue
-creation; `issue-delivery` merge mode; post-merge integrated verification of a
-composed delivery.
+- run `54a56badc9afa137f4a978df838a019c` reached `reviewed` in review-only mode:
+  triage reused its record, assessment came from the store, `pr-review` approved
+  head `43a58d0acb` (3/3 requirements verified, 2 non-blocking findings), and the
+  default mode refused to merge;
+- run `caa01b2a6d94d2e92ad0bdbc32375f08` with
+  `merge: {authorize: true, mode: "authorized"}` reused the implementation PR,
+  reviewed it again, prepared it, revalidated the approval at the prepared head,
+  invoked `pr-merge` with that head, and **merged PR #5 at
+  `8dab185cb76789091234f647c3fb367244fe17ce`** (2026-12-03T14:40:48Z). CI on the
+  merge commit reported success.
+
+That closes the composed path
+`triage → assess → implement → review → prepare → approve → merge → verify` with
+real child workflows, real CI and a real merge.
+
+**Not exercised live:** the correction loop inside `issue-delivery` itself (the
+same `pr-prepare` mechanism was validated directly, above); triage residual
+sub-issue creation; and a composed post-merge run whose integrated verification
+fails. `issue-delivery` reports a failure there as blocked, not as delivery.
 
 ### Verification of the file-order constraint
 
